@@ -10,12 +10,17 @@
     died(world, animal) -> None         # 사망 직후 1회 호출(학습기의 terminal 갱신)
 보상은 animal.reward_acc에 누적된다(다른 개체 차례에 잡아먹힌 경우의 -5 포함).
 """
+import math
 from collections import deque
 from random import Random, SystemRandom
 
 from . import config
 
 CAUSES = ("starvation", "dehydration", "predation", "age")
+# 재해 사망 원인. 평가 리포트 · CSV가 쓰는 CAUSES에는 넣지 않는다(평가 중에는 재해가 없다).
+LANDSLIDE = "landslide"
+ALL_CAUSES = CAUSES + (LANDSLIDE,)
+LANDSLIDE_CORNERS = ("nw", "ne", "sw", "se")     # 산사태가 일어나는 맵 모서리(북서 · 북동 · 남서 · 남동)
 
 
 def direction(dy, dx):
@@ -139,6 +144,7 @@ class World:
         self.browse_edible_dt = self.browse_regrow * config.BROWSE_EDIBLE_LEVEL
 
         self._make_terrain(rng)
+        self.events = []                   # 환경 변화 기록 (turn, 이름) — 그래프에 세로선으로 표시
         # 풀: eaten[i] = 마지막으로 뜯긴 시각. 수준 = (turn - eaten) / regrow, 0~1.
         full = rng.uniform(0.3, 1.0) if self.randomize else 0.6   # 처음부터 다 자란 칸의 비율
         self.eaten = [0.0] * n
@@ -180,7 +186,7 @@ class World:
         self.deaths = {s: 0 for s in config.SPECIES}          # 이번 step
         self.hunts = 0                                         # 이번 step(전 포식 종 합계)
         self.hunts_by = {c: 0 for c in config.CARNIVORES}      # 이번 step(포식 종별)
-        self.cause_total = {c: 0 for c in CAUSES}              # 누적(전 종)
+        self.cause_total = {c: 0 for c in ALL_CAUSES}          # 누적(전 종)
         self.metrics = self._blank_metrics()                   # 누적(행동 분석용)
 
         for s in config.SPECIES:
@@ -198,7 +204,7 @@ class World:
             m[f"deaths_{s}"] = 0           # 사망 수
             m[f"life_sum_{s}"] = 0         # 죽은 개체의 생존 step 합
             m[f"births_{s}"] = 0
-            for c in CAUSES:
+            for c in ALL_CAUSES:
                 m[f"deaths_{s}_{c}"] = 0
         for s in config.HERBIVORES:
             m[f"threat_steps_{s}"] = 0             # 가까운(NEAR_DIST 이내) 위협이 있던 step
@@ -249,32 +255,18 @@ class World:
                 break
             self._add_pond(water, far // C, far % C, 1.0, 1.0)
         self.water = water
-        self.shore_dist = dist
-        self.shore = [(not water[k]) and dist[k] == 0 for k in range(n)]
-        # 물가 최단 방향(물가에 있으면 0)
-        # water_opts[k]: 물가로 가는 걸음 후보 (방향, 도착 칸). 거리가 줄어드는 칸이 먼저,
-        # 그다음 거리가 같은 칸(앞이 다른 동물로 막혔을 때 옆으로 돌아가는 용도).
-        wdir = [0] * n
-        wopts = [()] * n
-        for k in range(n):
-            if water[k] or dist[k] <= 0:
-                continue
-            r, c = divmod(k, C)
-            closer, same = [], []
-            for a in (1, 2, 3, 4):
-                dr, dc = config.MOVES[a]
-                rr, cc = r + dr, c + dc
-                if 0 <= rr < R and 0 <= cc < C and not water[rr * C + cc]:
-                    if dist[rr * C + cc] == dist[k] - 1:
-                        closer.append((a, rr * C + cc))
-                    elif dist[rr * C + cc] == dist[k]:
-                        same.append((a, rr * C + cc))
-            rng.shuffle(closer)
-            rng.shuffle(same)
-            wdir[k] = closer[0][0]
-            wopts[k] = tuple(closer + same)
-        self.water_dir = wdir
-        self.water_opts = wopts
+        # block[k] = 지나갈 수 없는 칸(물 + 도로). 도로가 놓이기 전에는 water와 같은 목록 객체를
+        # 함께 쓴다(water를 고치면 block도 바뀐다). 첫 도로를 놓을 때 따로 복사한다(build_road).
+        self.block = water
+        self.road = [False] * n            # 서식지 단편화: 울타리 친 도로 칸
+        self.corridor = [False] * n        # 도로를 다시 건널 수 있게 연 생태통로 칸
+        self.dried = [False] * n           # 도로 공사로 말라 버린 호수 바닥(맨땅과 같지만 표시만 다르다)
+        self.last_dried = 0                # 마지막 build_road에서 마른 칸 수
+        self.roads = []                    # 놓인 도로 (방향 'v' | 'h', 시작 위치)
+        self.rubble = [False] * n          # 산사태로 무너진 칸(영구히 지나갈 수 없다)
+        self.landslides = []               # 일어난 산사태 기록(dict: turn, center, cells, killed)
+        self.last_landslide = None         # 마지막 산사태 기록(없으면 None)
+        self._water_paths(dist, rng)
         # 2) 초원: 타원 군집을 목표 면적이 찰 때까지 추가 (plant_grid_400.py의 군집 배치 방식)
         meadow = [False] * n
         covered, target = 0, config.MEADOW_COVERAGE * n
@@ -327,15 +319,423 @@ class World:
                             browse[k] = True
                             covered += 1
         self.browse = browse
-        self.browse_cells = [k for k in range(n) if browse[k]]
         self.burrow = burrow
-        self.burrow_cells = [k for k in range(n) if burrow[k]]
         self.meadow = meadow
-        self.meadow_cells = [k for k in range(n) if meadow[k]]
+        self._index_terrain()
+        self.terrain_version = getattr(self, "terrain_version", 0) + 1
+
+    def _water_paths(self, dist, rng):
+        """물가까지의 거리(dist)로 물가 칸 · 최단 방향 · 걸음 후보를 만든다(지나갈 수 없는 칸은 건너뛴다)."""
+        R, C = self.rows, self.cols
+        n = R * C
+        block = self.block
+        self.shore_dist = dist
+        self.shore = [(not block[k]) and dist[k] == 0 for k in range(n)]
+        # 물가 최단 방향(물가에 있으면 0)
+        # water_opts[k]: 물가로 가는 걸음 후보 (방향, 도착 칸). 거리가 줄어드는 칸이 먼저,
+        # 그다음 거리가 같은 칸(앞이 다른 동물로 막혔을 때 옆으로 돌아가는 용도).
+        # 도로로 막혀 물에 닿을 수 없는 칸은 방향 0 · 후보 없음(물을 찾을 단서가 없다).
+        wdir = [0] * n
+        wopts = [()] * n
+        for k in range(n):
+            if block[k] or dist[k] <= 0:
+                continue
+            r, c = divmod(k, C)
+            closer, same = [], []
+            for a in (1, 2, 3, 4):
+                dr, dc = config.MOVES[a]
+                rr, cc = r + dr, c + dc
+                if 0 <= rr < R and 0 <= cc < C and not block[rr * C + cc]:
+                    if dist[rr * C + cc] == dist[k] - 1:
+                        closer.append((a, rr * C + cc))
+                    elif dist[rr * C + cc] == dist[k]:
+                        same.append((a, rr * C + cc))
+            if not closer:
+                continue
+            rng.shuffle(closer)
+            rng.shuffle(same)
+            wdir[k] = closer[0][0]
+            wopts[k] = tuple(closer + same)
+        self.water_dir = wdir
+        self.water_opts = wopts
+
+    def _index_terrain(self):
+        """지형 배열에서 칸 목록 · 구역 번호를 다시 만든다(생성 직후와 도로 · 생태통로가 바뀔 때)."""
+        R, C = self.rows, self.cols
+        n = R * C
+        water, block, burrow = self.water, self.block, self.burrow
+        self.browse_cells = [k for k in range(n) if self.browse[k]]
+        self.burrow_cells = [k for k in range(n) if burrow[k]]
+        self.meadow_cells = [k for k in range(n) if self.meadow[k]]
         self.land_cells = [k for k in range(n) if not water[k]]
-        self.open_cells = [k for k in range(n) if not water[k] and not burrow[k]]
+        self.open_cells = [k for k in range(n) if not block[k] and not burrow[k]]
         self.edge_cells = [k for k in self.open_cells
                            if k // C in (0, R - 1) or k % C in (0, C - 1)]
+        self._label_regions()
+
+    def _label_regions(self):
+        """지나갈 수 있는 칸(굴 포함)을 상하좌우로 이어진 구역으로 나눈다. 넓은 구역부터 0, 1, 2, …
+
+        region[k] = 구역 번호(물 · 도로 칸은 -1). region_cells[i] = 구역 i의 칸 수,
+        region_water[i] = 구역 i 안에 물가가 있는가.
+        """
+        R, C = self.rows, self.cols
+        n = R * C
+        block = self.block
+        label = [-1] * n
+        comps = []
+        for s in range(n):
+            if block[s] or label[s] >= 0:
+                continue
+            idx = len(comps)
+            label[s] = idx
+            cells = [s]
+            i = 0
+            while i < len(cells):
+                k = cells[i]
+                i += 1
+                r, c = divmod(k, C)
+                for dr, dc in config.MOVES[1:]:
+                    rr, cc = r + dr, c + dc
+                    if 0 <= rr < R and 0 <= cc < C:
+                        j = rr * C + cc
+                        if not block[j] and label[j] < 0:
+                            label[j] = idx
+                            cells.append(j)
+            comps.append(cells)
+        order = sorted(range(len(comps)), key=lambda i: (-len(comps[i]), comps[i][0]))
+        remap = {old: new for new, old in enumerate(order)}
+        self.region = [remap[x] if x >= 0 else -1 for x in label]
+        self.region_cells = [len(comps[i]) for i in order]
+        shore = self.shore
+        self.region_water = [any(shore[k] for k in comps[i]) for i in order]
+        # 구역 이름표 위치: 구역 무게중심에 가장 가까운 구역 안 칸
+        anchors = []
+        for i in order:
+            cells = comps[i]
+            my = sum(k // C for k in cells) / len(cells)
+            mx = sum(k % C for k in cells) / len(cells)
+            anchors.append(min(cells, key=lambda k: (k // C - my) ** 2 + (k % C - mx) ** 2))
+        self.region_anchor = anchors
+
+    @property
+    def fragmented(self):
+        """도로나 산사태 잔해가 있는가(이때만 관측이 구역을 따진다)."""
+        return bool(self.roads or self.landslides)
+
+    # ── 서식지 단편화(도로 · 생태통로) ─────────────────────────────────────
+    def build_road(self, orientation):
+        """맵 끝에서 끝까지 울타리 친 도로를 놓는다. orientation = 'v'(세로) | 'h'(가로).
+
+        같은 방향 도로는 config.ROAD_POSITIONS 순서로 비어 있는 자리에 놓는다(더 놓을 자리가 없으면 None).
+        도로 칸의 풀 · 관목 · 굴 · 물은 사라지고, 그 위에 있던 동물은 가장 가까운 빈 칸으로 밀려난다.
+        도로가 호수를 가로질러 두 조각으로 자르면 작은 조각은 말라서 맨땅(마른 호수 바닥)이 된다
+        (두 조각이 같은 크기면 둘 다 남긴다). 이번에 마른 칸 수는 last_dried에 남는다.
+        돌려주는 값: 이벤트 이름(그래프 표시용).
+        """
+        if orientation not in ("v", "h"):
+            raise ValueError("orientation은 'v' 또는 'h'여야 합니다.")
+        R, C = self.rows, self.cols
+        width = max(1, int(config.ROAD_WIDTH))
+        span = C if orientation == "v" else R
+        used = {pos for o, pos in self.roads if o == orientation}
+        pos = None
+        for f in config.ROAD_POSITIONS:
+            p = min(max(0, int(round(f * span)) - width // 2), span - width)
+            if p not in used:
+                pos = p
+                break
+        if pos is None:
+            return None
+        if self.block is self.water:                      # 첫 도로: 물과 따로 관리하기 시작한다
+            self.block = list(self.water)
+        if orientation == "v":
+            cells = [r * C + c for r in range(R) for c in range(pos, pos + width)]
+        else:
+            cells = [r * C + c for r in range(pos, pos + width) for c in range(C)]
+        # 도로가 가로지르는 호수: 도로 양쪽 조각 중 작은 쪽을 말린다
+        on_road = set(cells)
+        axis = (lambda k: k % C) if orientation == "v" else (lambda k: k // C)
+        dried = []
+        for pond in self._ponds_touching(on_road):
+            before = [k for k in pond if k not in on_road and axis(k) < pos]
+            after = [k for k in pond if k not in on_road and axis(k) >= pos + width]
+            if before and after and len(before) != len(after):
+                dried += before if len(before) < len(after) else after
+        for k in dried:
+            self.water[k] = False
+            self.block[k] = False
+            self.dried[k] = True
+        self.last_dried = len(dried)
+        for k in cells:
+            self.water[k] = False                         # 도로는 물 위로도 지나간다
+            self.dried[k] = False
+            self.road[k] = True
+            self.corridor[k] = False
+            self.block[k] = True
+            self.meadow[k] = False
+            self.browse[k] = False
+            self.burrow[k] = False
+        self.roads.append((orientation, pos))
+        self._terrain_changed()
+        self._push_off(cells)
+        name = "세로 도로" if orientation == "v" else "가로 도로"
+        self.events.append((self.turn, name))
+        return name
+
+    def _ponds_touching(self, cells):
+        """cells와 겹치는 호수(상하좌우로 이어진 물 칸 덩어리)마다 칸 목록을 돌려준다."""
+        R, C = self.rows, self.cols
+        water = self.water
+        seen = set()
+        ponds = []
+        for s in cells:
+            if not water[s] or s in seen:
+                continue
+            seen.add(s)
+            pond = [s]
+            i = 0
+            while i < len(pond):
+                k = pond[i]
+                i += 1
+                r, c = divmod(k, C)
+                for dr, dc in config.MOVES[1:]:
+                    rr, cc = r + dr, c + dc
+                    if 0 <= rr < R and 0 <= cc < C:
+                        j = rr * C + cc
+                        if water[j] and j not in seen:
+                            seen.add(j)
+                            pond.append(j)
+            ponds.append(pond)
+        return ponds
+
+    def add_corridor(self):
+        """도로로 갈라진 이웃 구역 한 쌍을 생태통로(도로를 건너는 CORRIDOR_LENGTH칸 통로)로 잇는다.
+
+        아직 이어지지 않은 쌍 가운데 구역 번호가 가장 앞선(넓은) 쌍을 고르고, 두 구역이 맞닿은
+        도로 구간의 가운데에 통로를 연다. 이을 쌍이 없으면 None.
+        """
+        R, C = self.rows, self.cols
+        width = max(1, int(config.ROAD_WIDTH))
+        length = max(1, int(config.CORRIDOR_LENGTH))
+        road, block, region = self.road, self.block, self.region
+        cands = {}
+        for o, pos in self.roads:
+            along = R if o == "v" else C
+            for i in range(along - length + 1):
+                if o == "v":
+                    cells = [r * C + c for r in range(i, i + length) for c in range(pos, pos + width)]
+                    mid = i + length // 2
+                    sides = ((mid, pos - 1), (mid, pos + width))
+                else:
+                    cells = [r * C + c for r in range(pos, pos + width) for c in range(i, i + length)]
+                    mid = i + length // 2
+                    sides = ((pos - 1, mid), (pos + width, mid))
+                if not all(road[k] for k in cells):
+                    continue
+                ends = []
+                for r, c in sides:
+                    if 0 <= r < R and 0 <= c < C and not block[r * C + c]:
+                        ends.append(region[r * C + c])
+                if len(ends) == 2 and ends[0] != ends[1]:
+                    cands.setdefault((min(ends), max(ends)), []).append(cells)
+        if not cands:
+            return None
+        lst = cands[min(cands)]
+        for k in lst[len(lst) // 2]:
+            road[k] = False
+            block[k] = False
+            self.corridor[k] = True
+        self._terrain_changed()
+        self.events.append((self.turn, "생태통로"))
+        return "생태통로"
+
+    # ── 재해(산사태) ─────────────────────────────────────────────────────
+    def landslide(self, corner=None, controllers=None):
+        """산사태: 맵 네 모서리 중 한 곳이 크게 무너져 그 안의 동물은 모두 죽고, 그 칸들은 영구히 쓸 수 없게 된다.
+
+        corner = 'nw' | 'ne' | 'sw' | 'se'(LANDSLIDE_CORNERS). 생략하면 아직 무너지지 않은 모서리 중
+        하나를 무작위로 고른다(네 곳이 다 무너졌으면 None).
+        무너지는 영역 = 모서리를 중심으로 한 4분의 1 타원. 반지름은 맵 높이 · 너비의
+        config.LANDSLIDE_RADIUS_FRAC 비율이고, 경계는 몇 개의 완만한 굴곡(LANDSLIDE_EDGE_WAVE)으로 울퉁불퉁하다.
+        영역 안의 호수(물 칸)도 흙더미에 메워진다. 영역 밖에 남은 호수 조각이라도 잔해 · 도로에 둘러싸여
+        어떤 동물도 닿을 수 없게 되면 함께 메운다. 도로 · 이미 무너진 칸은 그대로 둔다.
+        무너진 칸의 풀 · 관목 · 굴 · 생태통로는 사라진다.
+        controllers를 주면 죽은 개체마다 정책의 died()를 부른다(학습 중인 정책의 terminal 처리).
+        돌려주는 값: 이벤트 이름 '산사태'(무너질 땅이 없으면 None). 자세한 결과는 last_landslide.
+        """
+        R, C = self.rows, self.cols
+        rng = self.rng
+        block, water = self.block, self.water
+        used = {x["corner"] for x in self.landslides}
+        if corner is None:
+            left = [x for x in LANDSLIDE_CORNERS if x not in used]
+            if not left:
+                return None
+            corner = left[rng.randrange(len(left))]
+        elif corner not in LANDSLIDE_CORNERS:
+            raise ValueError("corner는 'nw', 'ne', 'sw', 'se' 중 하나여야 합니다.")
+        elif corner in used:
+            return None
+        cy = 0 if corner[0] == "n" else R - 1
+        cx = 0 if corner[1] == "w" else C - 1
+        lo, hi = config.LANDSLIDE_RADIUS_FRAC
+        ry = R * rng.uniform(lo, hi)
+        rx = C * rng.uniform(lo, hi)
+        # 경계 굴곡: 각도(0 ~ 90도)에 따라 반지름이 완만하게 늘었다 줄었다 한다
+        amp = config.LANDSLIDE_EDGE_WAVE
+        waves = [(rng.uniform(-amp, amp), rng.randint(2, 6), rng.uniform(0, 2 * math.pi))
+                 for _ in range(3)]
+        cells = []
+        for r in range(R):
+            dy = abs(r - cy) / ry
+            if dy > 1.0 + 3 * amp:
+                continue
+            for c in range(C):
+                k = r * C + c
+                if block[k] and not water[k]:             # 도로 · 이미 무너진 칸(물은 메운다)
+                    continue
+                dx = abs(c - cx) / rx
+                theta = math.atan2(dy, dx)                # 0 = 가로 가장자리 쪽, pi/2 = 세로 가장자리 쪽
+                edge = 1.0 + sum(a * math.sin(f * theta + p) for a, f, p in waves)
+                if math.hypot(dx, dy) <= edge:
+                    cells.append(k)
+        if not cells:
+            return None
+        if self.block is self.water:                      # 물과 따로 관리하기 시작한다(build_road와 같다)
+            self.block = list(self.water)
+        block = self.block
+        victims = [self.occ[k] for k in cells if self.occ[k] is not None]
+        filled = [k for k in cells if water[k]]
+        for k in filled:
+            water[k] = False
+        # 남은 호수 조각 중 닿을 수 있는 땅(물가)이 하나도 없는 것도 메운다
+        cell_set = set(cells)
+        for k in cells:
+            block[k] = True
+        for pond in self._ponds_touching([k for k in range(R * C) if water[k]]):
+            reachable = False
+            for k in pond:
+                r, c = divmod(k, C)
+                for dr, dc in config.MOVES[1:]:
+                    rr, cc = r + dr, c + dc
+                    if 0 <= rr < R and 0 <= cc < C and not block[rr * C + cc]:
+                        reachable = True
+                        break
+                if reachable:
+                    break
+            if not reachable:
+                for k in pond:
+                    water[k] = False
+                    if k not in cell_set:
+                        cells.append(k)
+                        cell_set.add(k)
+                filled += pond
+        for k in cells:
+            self.rubble[k] = True
+            self.block[k] = True
+            self.meadow[k] = False
+            self.browse[k] = False
+            self.burrow[k] = False
+            self.corridor[k] = False
+            self.dried[k] = False
+        # 지형을 먼저 다시 계산해야 train 모드의 재생성이 잔해 위에 개체를 놓지 않는다
+        self._terrain_changed()
+        killed = {s: 0 for s in config.SPECIES}
+        for a in victims:
+            if a.alive:
+                killed[a.species] = killed.get(a.species, 0) + 1
+                self._kill(a, LANDSLIDE, controllers)
+        self.animals = [a for a in self.animals if a.alive]
+        for h in self.hunters:
+            self.hunters[h] = [a for a in self.animals if h in a.eats]
+        info = {"turn": self.turn, "corner": corner, "center": (cy, cx), "cells": len(cells),
+                "cell_list": cells, "killed": killed, "filled_water": len(filled)}
+        self.landslides.append(info)
+        self.last_landslide = info
+        self.events.append((self.turn, "산사태"))
+        return "산사태"
+
+    def _terrain_changed(self):
+        """도로 · 생태통로가 바뀐 뒤: 물가 경로 · 칸 목록 · 구역 · 시야 캐시를 다시 만든다."""
+        n = self.rows * self.cols
+        dist = self._shore_bfs(self.water, self.block)
+        self._water_paths(dist, self.rng)
+        self._index_terrain()
+        for cache in (self._grass_nb, self._browse_nb, self._prey_nb, self._refuge_nb):
+            for v in cache:
+                cache[v] = [None] * n
+        self.terrain_version += 1
+
+    def _push_off(self, cells):
+        """막힌 칸(새 도로) 위의 동물을 가장 가까운 빈 칸(들어갈 수 있는 칸)으로 옮긴다."""
+        R, C = self.rows, self.cols
+        occ, block, burrow = self.occ, self.block, self.burrow
+        for k in cells:
+            a = occ[k]
+            if a is None or not block[k]:
+                continue
+            seen = {k}
+            queue = deque([k])
+            dest = None
+            while queue and dest is None:
+                j = queue.popleft()
+                r, c = divmod(j, C)
+                for dr, dc in config.MOVES[1:]:
+                    rr, cc = r + dr, c + dc
+                    if 0 <= rr < R and 0 <= cc < C:
+                        t = rr * C + cc
+                        if t in seen:
+                            continue
+                        seen.add(t)
+                        if not block[t] and occ[t] is None and (a.burrower or not burrow[t]):
+                            dest = t
+                            break
+                        queue.append(t)
+            occ[k] = None
+            if dest is None:                              # 빈 칸이 하나도 없다(사실상 일어나지 않음)
+                a.alive = False
+                self.n_alive[a.species] -= 1
+                continue
+            occ[dest] = a
+            a.row, a.col = divmod(dest, C)
+            a.last_dir = 0
+            a.streak = 0
+        if any(not a.alive for a in self.animals):
+            self.animals = [a for a in self.animals if a.alive]
+            for h in self.hunters:
+                self.hunters[h] = [a for a in self.animals if h in a.eats]
+
+    def region_summary(self):
+        """구역별 요약 목록(넓은 구역부터): id, cells(칸 수), water(물가 있음), anchor(이름표 칸),
+        counts({종: 마릿수}). 땅 칸의 REGION_MIN_FRACTION 미만인 구역은 하나('small')로 합친다."""
+        n_land = max(1, sum(self.region_cells))
+        min_cells = config.REGION_MIN_FRACTION * n_land
+        out, small = [], None
+        bucket = {}
+        for i, cells in enumerate(self.region_cells):
+            if cells >= min_cells:
+                row = {"id": i, "cells": cells, "water": self.region_water[i],
+                       "anchor": self.region_anchor[i], "counts": {s: 0 for s in config.SPECIES}}
+                out.append(row)
+                bucket[i] = row
+            else:
+                if small is None:
+                    small = {"id": "small", "cells": 0, "water": False, "anchor": None,
+                             "regions": 0, "counts": {s: 0 for s in config.SPECIES}}
+                small["cells"] += cells
+                small["regions"] += 1
+                small["water"] = small["water"] or self.region_water[i]
+                bucket[i] = small
+        region, C = self.region, self.cols
+        for a in self.animals:
+            if a.alive:
+                row = bucket.get(region[a.row * C + a.col])
+                if row is not None:
+                    row["counts"][a.species] += 1
+        if small is not None:
+            out.append(small)
+        return out
 
     def _add_pond(self, water, cy, cx, ry, rx):
         R, C = self.rows, self.cols
@@ -347,13 +747,18 @@ class World:
                 if ((r - cy) / ry) ** 2 + ((c - cx) / rx) ** 2 <= 1:
                     water[r * C + c] = True
 
-    def _shore_bfs(self, water):
-        """각 땅 칸에서 물가(물에 상하좌우로 인접한 땅 칸)까지의 최단 이동 거리."""
+    def _shore_bfs(self, water, block=None):
+        """각 땅 칸에서 물가(물에 상하좌우로 인접한 땅 칸)까지의 최단 이동 거리.
+
+        block = 지나갈 수 없는 칸(물 + 도로). 생략하면 물만 막는다.
+        """
         R, C = self.rows, self.cols
+        if block is None:
+            block = water
         dist = [-1] * (R * C)
         queue = deque()
         for k in range(R * C):
-            if water[k]:
+            if block[k]:
                 continue
             r, c = divmod(k, C)
             if (r > 0 and water[k - C]) or (r < R - 1 and water[k + C]) \
@@ -367,11 +772,11 @@ class World:
                 rr, cc = r + dr, c + dc
                 if 0 <= rr < R and 0 <= cc < C:
                     j = rr * C + cc
-                    if not water[j] and dist[j] < 0:
+                    if not block[j] and dist[j] < 0:
                         dist[j] = dist[k] + 1
                         queue.append(j)
         # 물이 하나도 없거나 닿을 수 없는 칸은 아주 먼 것으로 취급
-        return [d if d >= 0 or water[k] else 10 ** 6 for k, d in enumerate(dist)]
+        return [d if d >= 0 or block[k] else 10 ** 6 for k, d in enumerate(dist)]
 
     # ── 개체 생성 ────────────────────────────────────────────────────────
     def _spawn(self, species, initial=False, cell=None, energy=None, hydration=None):
@@ -414,6 +819,22 @@ class World:
 
     def is_water(self, r, c):
         return self.in_bounds(r, c) and self.water[r * self.cols + c]
+
+    def is_road(self, r, c):
+        """도로(울타리) 칸인가: 어떤 동물도 지나갈 수 없다."""
+        return self.in_bounds(r, c) and self.road[r * self.cols + c]
+
+    def is_dried(self, r, c):
+        """도로 공사로 물이 사라진 호수 바닥인가(지나갈 수 있고 풀은 자라지 않는다)."""
+        return self.in_bounds(r, c) and self.dried[r * self.cols + c]
+
+    def is_corridor(self, r, c):
+        """생태통로 칸인가: 도로였던 곳을 다시 건널 수 있게 연 칸(풀은 자라지 않는다)."""
+        return self.in_bounds(r, c) and self.corridor[r * self.cols + c]
+
+    def is_rubble(self, r, c):
+        """산사태로 무너진 칸인가: 영구히 지나갈 수 없고 아무것도 자라지 않는다."""
+        return self.in_bounds(r, c) and self.rubble[r * self.cols + c]
 
     def is_meadow(self, r, c):
         return self.in_bounds(r, c) and self.meadow[r * self.cols + c]
@@ -461,7 +882,7 @@ class World:
         if not (0 <= r < self.rows and 0 <= c < self.cols):
             return False
         k = r * self.cols + c
-        if self.water[k]:
+        if self.block[k]:                                # 물 · 도로
             return False
         if self.burrow[k]:                               # 굴: 쓸 수 있는 종만, 비어 있을 때만
             return a.burrower and self.occ[k] is None
@@ -537,11 +958,11 @@ class World:
     def _build_prey_nb(self, v, k):
         R, C = self.rows, self.cols
         r, c = divmod(k, C)
-        water = self.water
+        block = self.block
         out = []
         for dy, dx, dist, d in self._offsets[v][k % 8]:
             rr, cc = r + dy, c + dx
-            if 0 <= rr < R and 0 <= cc < C and not water[rr * C + cc]:
+            if 0 <= rr < R and 0 <= cc < C and not block[rr * C + cc]:
                 out.append((rr * C + cc, d, dist))
         self._prey_nb[v][k] = out
         return out
@@ -615,6 +1036,10 @@ class World:
         v = self.vision[sp]
         near = self.near[sp]
         occ = self.occ
+        # 서식지 단편화: 도로 너머(다른 구역)의 먹이 · 포식자는 닿을 수 없으므로 State에 넣지 않는다.
+        # 도로가 없으면 reg = None(예전과 똑같이 동작).
+        reg = self.region if (self.roads or self.landslides) else None
+        mr = reg[k] if reg is not None else 0
         if a.carnivore:
             nb = self._prey_nb[v][k] or self._build_prey_nb(v, k)
             eats = a.eats
@@ -624,7 +1049,8 @@ class World:
             if a.sizes < 2:
                 for cell, d, dist in nb:
                     o = occ[cell]
-                    if o is not None and o.species in eats and not burrow[cell]:
+                    if o is not None and o.species in eats and not burrow[cell] \
+                            and (reg is None or reg[cell] == mr):
                         a.target = o
                         a.target_dist = dist
                         return (eb, hb, d, 1 if dist <= near else 2, self.water_direction(k, a))
@@ -635,7 +1061,8 @@ class World:
                 if found is not None and dist > fdist:
                     break
                 o = occ[cell]
-                if o is not None and o.species in eats and not burrow[cell]:
+                if o is not None and o.species in eats and not burrow[cell] \
+                        and (reg is None or reg[cell] == mr):
                     if o.size == 2:                      # 같은 거리면 대형 우선
                         found, fd, fdist = o, d, dist
                         break
@@ -678,7 +1105,8 @@ class World:
                 dc = f.col - c
                 if dc < 0:
                     dc = -dc
-                if dr + dc < best and f.alive:
+                if dr + dc < best and f.alive \
+                        and (reg is None or reg[f.row * self.cols + f.col] == mr):
                     best = dr + dc
                     threat = f
         a.target = threat
@@ -718,13 +1146,13 @@ class World:
         if dr:
             step = 1 if dr > 0 else -1
             k = (r + step) * C + c
-            if not self.water[k] and not self.burrow[k] \
+            if not self.block[k] and not self.burrow[k] \
                     and self.open_path(r + step, c, dr - step, dc):
                 return True
         if dc:
             step = 1 if dc > 0 else -1
             k = r * C + c + step
-            if not self.water[k] and not self.burrow[k] \
+            if not self.block[k] and not self.burrow[k] \
                     and self.open_path(r, c + step, dr, dc - step):
                 return True
         return False
@@ -789,9 +1217,9 @@ class World:
         if action:
             dr, dc = config.MOVES[action]
             r, c = a.row + dr, a.col + dc
-            if not (0 <= r < self.rows and 0 <= c < C) or self.water[r * C + c] \
+            if not (0 <= r < self.rows and 0 <= c < C) or self.block[r * C + c] \
                     or (self.burrow[r * C + c] and not a.burrower):
-                reward += config.REWARD_BLOCKED          # 경계 · 물 · (들어갈 수 없는) 굴에 막힘
+                reward += config.REWARD_BLOCKED          # 경계 · 물 · 도로 · (들어갈 수 없는) 굴에 막힘
                 m["blocked_moves"] += 1
             else:
                 t = r * C + c
@@ -827,7 +1255,7 @@ class World:
                         r2, c2 = r + dr, c + dc
                         if 0 <= r2 < self.rows and 0 <= c2 < C:
                             t2 = r2 * C + c2
-                            if occ[t2] is None and not self.water[t2] \
+                            if occ[t2] is None and not self.block[t2] \
                                     and (a.burrower or not self.burrow[t2]):
                                 occ[k] = None
                                 occ[t2] = a
@@ -1041,7 +1469,7 @@ class World:
             r, c = a.row + dr, a.col + dc
             if 0 <= r < self.rows and 0 <= c < C:
                 t = r * C + c
-                if not self.water[t] and self.occ[t] is None \
+                if not self.block[t] and self.occ[t] is None \
                         and (a.burrower or not self.burrow[t]):
                     sites.append(t)
         if not sites:
@@ -1078,6 +1506,7 @@ class World:
         m[f"deaths_{sp}_{cause}"] += 1
         self.deaths[sp] += 1
         self.cause_total[cause] += 1
-        controllers[sp].died(self, a)
+        if controllers is not None:
+            controllers[sp].died(self, a)
         if self.mode == "train":
             self._spawn(sp)                               # 개체수 유지: 무작위 위치에 즉시 재생성

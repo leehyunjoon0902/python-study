@@ -31,6 +31,8 @@ def main(argv=None):
     p.add_argument("--watch", action="store_true", help="뷰어 실행")
     p.add_argument("--policy", choices=("trained", "random", "rule"), default="trained")
     p.add_argument("--seed", type=int, default=42, help="뷰어 배치 seed")
+    p.add_argument("--warmup", type=int, default=0,
+                   help="뷰어를 띄우기 전에 미리 진행할 step 수(그래프에는 처음부터 다 나온다)")
     p.add_argument("--plots", action="store_true", help="차트 PNG 저장")
     args = p.parse_args(argv)
 
@@ -76,6 +78,18 @@ def main(argv=None):
         except FileNotFoundError as err:
             print(err)
             return 1
+        if args.warmup > 0:
+            # 화면 없이 미리 돌린다(뷰어 '최대' 속도보다 몇 배 빠르다). 모두 사라지면 거기서 멈춘다.
+            print(f"뷰어를 띄우기 전에 {args.warmup} step을 미리 진행합니다...", flush=True)
+            for t in range(1, args.warmup + 1):
+                sim.step()
+                if not sim.world.animals:
+                    print(f"  turn {t}: 모든 동물이 사라져 미리 진행을 멈춥니다.")
+                    break
+                if t % 1000 == 0:
+                    counts = " · ".join(f"{config.SPECIES_LABEL[s]} {sim.world.n_alive[s]}"
+                                        for s in config.SPECIES)
+                    print(f"  turn {t}: {counts}", flush=True)
         viewer.run(sim)
     return 0
 

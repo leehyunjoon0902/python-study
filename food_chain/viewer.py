@@ -7,6 +7,9 @@
 
 조작: Space = 재생/정지, → = 한 step, R = 새 배치, G = 개체수 그래프 창,
       격자 클릭 = 개체 선택(시야 · 사냥 반경 표시).
+환경 변화(서식지 단편화): V = 세로 도로 건설, H = 가로 도로 건설, C = 생태통로 추가.
+      재학습 없이 실행 중인 세계의 지형만 바꾼다. 도로로 나뉜 구역마다 마릿수를 패널에 보여 주고,
+      그래프에는 변화를 준 turn에 세로 점선을 긋는다.
 
 오른쪽 패널: 종별 마릿수(초식 합계 / 육식 합계 두 줄), 먹이층 · 굴 · 질주 · 사냥 · 유입 · 누적 사망 요약,
 개체수 그래프 1장(초식 합계 = 왼쪽 눈금 · 실선, 육식 합계 = 오른쪽 눈금 · 점선, 기본 = step 0부터 전체).
@@ -119,6 +122,19 @@ LINE_COLOR = {'rabbit': '#2a78d6', 'deer': '#7048c8', 'fox': '#eb6834', 'wolf': 
 _FALLBACK_LINE = ('#1baf7a', '#d6336c', '#495057', '#e8a400')
 SELECT_COLOR = '#ffd43b'
 BG = '#f1f3f5'
+ROAD_COLOR = '#343a40'          # 도로(울타리): 어떤 동물도 지나갈 수 없음
+CORRIDOR_COLOR = '#20c997'      # 생태통로: 도로를 건너는 통로(풀 · 관목과 다른 청록)
+DRIED_COLOR = '#c8a97e'         # 도로 공사로 말라 버린 호수 바닥(맨땅보다 밝은 황토색)
+RUBBLE_COLOR = '#6f4e37'        # 산사태 잔해: 영구히 못 지나감(짙은 갈색 + 밝은 돌 무늬)
+RUBBLE_ROCK = '#d6c3a5'
+RUBBLE_ROCKS = ((0.18, 0.2), (0.62, 0.15), (0.38, 0.55), (0.75, 0.6), (0.12, 0.78))
+LANDSLIDE_FLASH = '#ff2d2d'     # 방금 무너진 영역 테두리(잠깐 보였다 사라진다)
+LANDSLIDE_FLASH_MS = 2500
+CORNER_NAME = {'nw': '왼쪽 위 모서리', 'ne': '오른쪽 위 모서리',
+               'sw': '왼쪽 아래 모서리', 'se': '오른쪽 아래 모서리'}
+EVENT_COLOR = '#212529'         # 그래프의 환경 변화 표시선
+REGION_TEXT = '#ffffff'         # 지도 위 구역 번호
+REGION_BG = '#1c1f23'
 
 
 def _rgb(rgb) -> str:
@@ -156,7 +172,8 @@ def compute_cell_size(rows: int, cols: int, screen_w: int, screen_h: int) -> int
     return max(5, min(MAX_CELL, int(min(by_frac, by_width, by_height))))
 
 
-_KEY_COLOR = {'W': WATER_COLOR, 'B': BARE_COLOR, 'U': BURROW_COLOR}
+_KEY_COLOR = {'W': WATER_COLOR, 'B': BARE_COLOR, 'U': BURROW_COLOR, 'D': ROAD_COLOR,
+              'P': CORRIDOR_COLOR, 'X': DRIED_COLOR, 'L': RUBBLE_COLOR}
 _SHELTER_KEY = {'U': 'burrow'}
 
 
@@ -315,6 +332,13 @@ class Viewer:
         self.has_burrow = callable(getattr(w, 'is_burrow', None))
         self.has_browse = (callable(getattr(w, 'is_browse', None))
                            and callable(getattr(w, 'browse_level', None)))
+        # 서식지 단편화(도로 · 생태통로)를 지원하는 World인가
+        self.has_roads = (callable(getattr(w, 'build_road', None))
+                          and callable(getattr(w, 'add_corridor', None)))
+        # 재해(산사태)를 지원하는 World인가
+        self.has_landslide = callable(getattr(w, 'landslide', None))
+        self._landslide_timer = None
+        self._terrain_ver = None             # 지형 캐시가 어떤 terrain_version 기준인지
         self.shelter_counts: dict = {}       # (은신처, 종) → 마리 수(매 프레임 다시 셈)
         self.sprinting_ids: set = set()      # 질주 조건을 채운 개체 id(매 프레임 다시 셈)
         # 개체수 시계열 캐시(history 를 새 step 만큼만 읽는다) — 패널 그래프와 그래프 창이 함께 쓴다.
@@ -372,6 +396,30 @@ class Viewer:
                            font=(FONT, 9), padx=6, command=self._on_speed).pack(side='left')
         tk.Label(ctrl, text='step/s', font=(FONT, 10), bg=BG).pack(side='left', padx=(3, 0))
 
+        if self.has_roads or self.has_landslide:
+            env = tk.Frame(left, bg=BG)
+            env.pack(fill='x', pady=(6, 0))
+            tk.Label(env, text='환경 변화:', font=(FONT, 10, 'bold'),
+                     bg=BG).pack(side='left')
+        if self.has_roads:
+            self.road_v_btn = tk.Button(env, text='세로 도로 건설 (V)',
+                                        command=lambda: self.build_road('v'), **bopt)
+            self.road_v_btn.pack(side='left', padx=(6, 0))
+            self.road_h_btn = tk.Button(env, text='가로 도로 건설 (H)',
+                                        command=lambda: self.build_road('h'), **bopt)
+            self.road_h_btn.pack(side='left', padx=4)
+            self.corridor_btn = tk.Button(env, text='생태통로 추가 (C)',
+                                          command=self.add_corridor, **bopt)
+            self.corridor_btn.pack(side='left')
+        if self.has_landslide:
+            self.landslide_btn = tk.Button(env, text='⛰ 산사태 (L)', command=self.landslide,
+                                           bg='#ffe3e3', activebackground='#ffc9c9', **bopt)
+            self.landslide_btn.pack(side='left', padx=(10 if self.has_roads else 6, 0))
+            self._update_landslide_btn()
+        if self.has_roads or self.has_landslide:
+            tk.Label(env, text='  재학습 없이 지금 세계의 지형만 바뀝니다', font=(FONT, 9),
+                     fg='#868e96', bg=BG).pack(side='left')
+
         self.message = tk.Label(left, text='', font=(FONT, 11, 'bold'), fg='#c92a2a',
                                 bg=BG, anchor='w')
         self.message.pack(fill='x', pady=(4, 0))
@@ -396,6 +444,10 @@ class Viewer:
         self.deaths_label = tk.Label(right, text='', font=(FONT, 9), bg=BG, fg='#495057',
                                      anchor='w', justify='left', wraplength=PANEL_W)
         self.deaths_label.pack(fill='x', pady=(2, 0))
+        # 서식지 구역(도로로 나뉜 뒤에만 내용이 생긴다)
+        self.region_label = tk.Label(right, text='', font=(FONT, 9), bg=BG, fg='#212529',
+                                     anchor='w', justify='left', wraplength=PANEL_W)
+        self.region_label.pack(fill='x', pady=(2, 0))
 
         # 개체수 그래프: 초식 합계(왼쪽 눈금 · 실선) vs 육식 합계(오른쪽 눈금 · 점선)
         head = tk.Frame(right, bg=BG)
@@ -432,6 +484,12 @@ class Viewer:
         if self.has_burrow:
             names = '·'.join(SPECIES_NAME.get(m, m) for m in burrow_sp) or '토끼'
             terrain.append(('rect', BURROW_COLOR, f'은신처(굴, {names}만)'))
+        if self.has_roads:
+            terrain.append(('rect', ROAD_COLOR, '도로(못 건넘)'))
+            terrain.append(('rect', CORRIDOR_COLOR, '생태통로'))
+            terrain.append(('rect', DRIED_COLOR, '마른 호수'))
+        if self.has_landslide:
+            terrain.append(('rubble', None, '산사태 잔해(못 지나감)'))
         animals = []
         for group, members in (('초식:', self.herbivores), ('육식:', self.carnivores)):
             if members:
@@ -465,6 +523,12 @@ class Viewer:
                     for fx, fy in BROWSE_DOTS:
                         lx, ly = x + 1 + fx * (s - 4), y - s / 2 + 1 + fy * (s - 4)
                         lg.create_rectangle(lx, ly, lx + 2, ly + 2, fill=BROWSE_DOT, outline='')
+                elif kind == 'rubble':
+                    lg.create_rectangle(x, y - s / 2, x + s, y + s / 2, fill=RUBBLE_COLOR,
+                                        outline='#868e96')
+                    for fx, fy in RUBBLE_ROCKS:
+                        lx, ly = x + 1 + fx * (s - 5), y - s / 2 + 1 + fy * (s - 5)
+                        lg.create_rectangle(lx, ly, lx + 3, ly + 3, fill=RUBBLE_ROCK, outline='')
                 elif kind == 'sprint':
                     lg.create_image(x + s / 2 + 1, y, image=self._sprite(arg, False, 18))
                     self._draw_sprint_arrow(lg, x + s / 2 + 1, y, 4, 18, tags=())
@@ -518,6 +582,14 @@ class Viewer:
         top.bind('<R>', lambda e: self.reset())
         top.bind('<g>', lambda e: self.open_graph())
         top.bind('<G>', lambda e: self.open_graph())
+        if self.has_roads:
+            for key, fn in (('v', lambda: self.build_road('v')), ('h', lambda: self.build_road('h')),
+                            ('c', self.add_corridor)):
+                top.bind(f'<{key}>', lambda e, f=fn: f())
+                top.bind(f'<{key.upper()}>', lambda e, f=fn: f())
+        if self.has_landslide:
+            top.bind('<l>', lambda e: self.landslide())
+            top.bind('<L>', lambda e: self.landslide())
 
     # ------------------------------------------------------------ 그래프 창
     def open_graph(self):
@@ -541,7 +613,7 @@ class Viewer:
 
     def start(self):
         if not self.sim.world.animals:
-            self.message.config(text='모든 동물이 사라졌습니다. 새 배치(R)로 다시 시작하세요.')
+            self._say('모든 동물이 사라졌습니다. 새 배치(R)로 다시 시작하세요.')
             return
         self.playing = True
         self.play_btn.config(text='⏸ 일시정지 (Space)')
@@ -599,7 +671,7 @@ class Viewer:
         except Exception:
             self.stop()
             traceback.print_exc()
-            self.message.config(text='시뮬레이션 오류가 발생했습니다(터미널 로그 확인).')
+            self._say('시뮬레이션 오류가 발생했습니다(터미널 로그 확인).')
             return False
         now = time.perf_counter()
         self._step_times.append(now)
@@ -612,6 +684,129 @@ class Viewer:
             self.render()
         return self.playing or render
 
+    # ------------------------------------------------------------ 환경 변화
+    def build_road(self, orientation):
+        """도로를 놓는다(재생 중이면 계속 재생). 결과를 메시지 줄에 알린다."""
+        w = self.sim.world
+        if not self.has_roads:
+            return None
+        name = w.build_road(orientation)
+        if name is None:
+            kind = '세로' if orientation == 'v' else '가로'
+            self._say(f'{kind} 도로를 더 놓을 자리가 없습니다.', '#c92a2a')
+        else:
+            n = len(self._big_regions(w))
+            dried = int(getattr(w, 'last_dried', 0) or 0)
+            lake = f' 잘린 호수의 작은 쪽 {dried}칸이 말랐습니다.' if dried else ''
+            self._say(f'Turn {w.turn}: {name} 건설 — 서식지가 {n}개 구역으로 나뉘었습니다.{lake}',
+                      '#1864ab')
+        self.render()
+        return name
+
+    def add_corridor(self):
+        """도로로 갈라진 이웃 구역 한 쌍을 생태통로로 잇는다."""
+        w = self.sim.world
+        if not self.has_roads:
+            return None
+        name = w.add_corridor()
+        if name is None:
+            msg = ('도로가 없습니다. 먼저 도로를 건설하세요.' if not getattr(w, 'roads', None)
+                   else '이미 모든 구역이 이어져 있습니다.')
+            self._say(msg, '#c92a2a')
+        else:
+            n = len(self._big_regions(w))
+            self._say(f'Turn {w.turn}: 생태통로 추가 — 이제 {n}개 구역입니다.', '#087f5b')
+        self.render()
+        return name
+
+    def landslide(self):
+        """아직 무너지지 않은 맵 모서리 한 곳에 큰 산사태를 일으킨다(재생 중이면 계속 재생).
+        결과를 메시지 줄에 알린다. 네 모서리가 다 무너지면 버튼을 끈다."""
+        w = self.sim.world
+        if not self.has_landslide:
+            return None
+        name = w.landslide(controllers=getattr(self.sim, 'controllers', None))
+        if name is None:
+            self._say('네 모서리가 모두 이미 무너졌습니다. 더 일어날 산사태가 없습니다.', '#c92a2a')
+            self._update_landslide_btn()
+            self.render()
+            return None
+        info = getattr(w, 'last_landslide', None) or {}
+        killed = info.get('killed', {})
+        total = sum(killed.values())
+        each = ' · '.join(f'{SPECIES_NAME.get(s, s)} {n}' for s, n in killed.items() if n)
+        dead = f'동물 {total}마리({each})가 죽었습니다' if total else '죽은 동물은 없습니다'
+        where = CORNER_NAME.get(info.get('corner'), '모서리')
+        share = 100 * info.get('cells', 0) / max(1, w.rows * w.cols)
+        lake = info.get('filled_water', 0)
+        lake = f' 호수 {lake}칸도 메워졌습니다.' if lake else ''
+        self._say(f'Turn {w.turn}: 산사태 — {where} {info.get("cells", 0)}칸(맵의 {share:.0f}%)이 '
+                  f'무너져 {dead}.{lake} 이 땅은 앞으로 쓸 수 없습니다.', '#a61e4d')
+        self._update_landslide_btn()
+        self.render()
+        self._flash_landslide(info.get('cell_list', ()))
+        return name
+
+    def _update_landslide_btn(self):
+        """남은 모서리 수를 버튼에 보여 주고, 다 무너졌으면 버튼을 끈다."""
+        btn = getattr(self, 'landslide_btn', None)
+        if btn is None:
+            return
+        done = len(getattr(self.sim.world, 'landslides', None) or ())
+        left = max(0, 4 - done)
+        btn.config(text=f'⛰ 산사태 (L) · 남은 모서리 {left}',
+                   state='normal' if left else 'disabled')
+
+    def _flash_landslide(self, cells):
+        """방금 무너진 영역의 테두리를 잠깐 빨갛게 보여 준다."""
+        cv, s, C = self.canvas, self.cell, self.sim.world.cols
+        self._clear_landslide_flash()
+        inside = {divmod(k, C) for k in cells}
+        kw = dict(fill=LANDSLIDE_FLASH, width=3, tags=('landslide',))
+        for r, c in inside:
+            x0, y0, x1, y1 = c * s, r * s, (c + 1) * s, (r + 1) * s
+            if (r - 1, c) not in inside:
+                cv.create_line(x0, y0, x1, y0, **kw)
+            if (r + 1, c) not in inside:
+                cv.create_line(x0, y1, x1, y1, **kw)
+            if (r, c - 1) not in inside:
+                cv.create_line(x0, y0, x0, y1, **kw)
+            if (r, c + 1) not in inside:
+                cv.create_line(x1, y0, x1, y1, **kw)
+        if inside:
+            self._landslide_timer = self.root.after(LANDSLIDE_FLASH_MS, self._clear_landslide_flash)
+
+    def _clear_landslide_flash(self):
+        """산사태 테두리를 지운다(예약된 지우기도 취소)."""
+        if self._landslide_timer is not None:
+            try:
+                self.root.after_cancel(self._landslide_timer)
+            except tk.TclError:
+                pass
+            self._landslide_timer = None
+        try:
+            self.canvas.delete('landslide')
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _show_regions(w):
+        """구역 정보를 보여 줄까: 도로가 있거나, 산사태로 땅이 둘 이상의 큰 구역으로 갈렸을 때."""
+        if getattr(w, 'roads', None):
+            return True
+        return bool(getattr(w, 'landslides', None)) and len(Viewer._big_regions(w)) > 1
+
+    @staticmethod
+    def _big_regions(w):
+        """패널에 따로 보여 줄(작은 구역 묶음이 아닌) 구역 목록."""
+        summary = getattr(w, 'region_summary', None)
+        if not callable(summary):
+            return []
+        return [r for r in summary() if r['id'] != 'small']
+
+    def _say(self, text, color='#c92a2a'):
+        self.message.config(text=text, fg=color)
+
     def reset(self):
         self.stop()
         self.sim.reset(seed=None)
@@ -619,6 +814,8 @@ class Viewer:
         self._click_cell = None
         self._world_ref = None      # 같은 World 객체를 재사용해도 지형을 다시 읽도록
         self.message.config(text='')
+        self._clear_landslide_flash()
+        self._update_landslide_btn()
         self.render()
 
     def _on_click(self, event):
@@ -646,19 +843,34 @@ class Viewer:
     def _refresh_terrain_cache(self):
         """World 객체가 바뀌면(새 배치) 지형 정보를 다시 읽는다."""
         w = self.sim.world
-        if self._world_ref is w and getattr(self, '_terrain_turn', -1) <= w.turn:
+        ver = getattr(w, 'terrain_version', None)
+        if self._world_ref is w and getattr(self, '_terrain_turn', -1) <= w.turn \
+                and ver == self._terrain_ver:
             self._terrain_turn = w.turn
             return
         self._world_ref = w
         self._terrain_turn = w.turn
+        self._terrain_ver = ver
         burrow = getattr(w, 'is_burrow', None)
         if not callable(burrow):
             burrow = None
         browse = w.is_browse if self.has_browse else None
+        road = getattr(w, 'is_road', None) if self.has_roads else None
+        corridor = getattr(w, 'is_corridor', None) if self.has_roads else None
+        dried = getattr(w, 'is_dried', None) if self.has_roads else None
+        rubble = getattr(w, 'is_rubble', None) if self.has_landslide else None
         terrain = []
         for r in range(w.rows):
             for c in range(w.cols):
-                if w.is_water(r, c):
+                if rubble is not None and rubble(r, c):
+                    terrain.append('L')
+                elif road is not None and road(r, c):
+                    terrain.append('D')
+                elif corridor is not None and corridor(r, c):
+                    terrain.append('P')
+                elif dried is not None and dried(r, c):
+                    terrain.append('X')
+                elif w.is_water(r, c):
                     terrain.append('W')
                 elif burrow is not None and burrow(r, c):
                     terrain.append('U')
@@ -673,11 +885,35 @@ class Viewer:
         for i, t in enumerate(terrain):     # 고정 지형 칸 색(풀 · 관목은 매 프레임 단계로 칠함)
             self._cell_keys[i] = t if t not in ('M', 'V') else None
         self._terrain_dirty = True
-        self._build_pattern([rc for _, rc in self._browse_cells])
+        self._build_pattern([rc for _, rc in self._browse_cells],
+                            [divmod(i, w.cols) for i, t in enumerate(terrain) if t == 'L'])
+        self._draw_region_labels()
 
-    def _build_pattern(self, browse_cells):
-        """관목 칸에 점 무늬(줄기)를 찍은 투명 이미지를 지형 위에 겹친다(칸이 없으면 비움)."""
-        if not browse_cells:
+    def _draw_region_labels(self):
+        """도로로 나뉘었으면 지도 위 각 구역 가운데에 '구역 N' 이름표를 단다."""
+        cv = self.canvas
+        cv.delete('region')
+        w = self.sim.world
+        if not self._show_regions(w):
+            return
+        s = self.cell
+        for i, reg in enumerate(self._big_regions(w)):
+            k = reg.get('anchor')
+            if k is None:
+                continue
+            r, c = divmod(k, w.cols)
+            x, y = c * s + s / 2, r * s + s / 2
+            t = cv.create_text(x, y, text=f'구역 {i + 1}', fill=REGION_TEXT,
+                               font=(FONT, 11, 'bold'), tags=('region', 'region_text'))
+            x0, y0, x1, y1 = cv.bbox(t)
+            cv.create_rectangle(x0 - 4, y0 - 1, x1 + 4, y1 + 1, fill=REGION_BG, outline='',
+                                stipple='gray75', tags=('region',))
+            cv.tag_raise(t)
+
+    def _build_pattern(self, browse_cells, rubble_cells=()):
+        """관목 칸에 점 무늬(줄기), 산사태 잔해 칸에 돌 무늬를 찍은 투명 이미지를 지형 위에 겹친다
+        (칸이 없으면 비움)."""
+        if not browse_cells and not rubble_cells:
             self._pattern_img = None
             self.canvas.itemconfig(self._pattern_item, image='')
             return
@@ -689,6 +925,12 @@ class Viewer:
             for fx, fy in BROWSE_DOTS:
                 lx, ly = x0 + int(fx * (s - d)), y0 + int(fy * (s - d))
                 img.put(BROWSE_DOT, to=(lx, ly, lx + d, ly + d))
+        rd = max(1, round(s / 6))
+        for r, c in rubble_cells:
+            x0, y0 = c * s, r * s
+            for fx, fy in RUBBLE_ROCKS:
+                lx, ly = x0 + int(fx * (s - rd)), y0 + int(fy * (s - rd))
+                img.put(RUBBLE_ROCK, to=(lx, ly, lx + rd, ly + rd))
         self._pattern_img = img
         self.canvas.itemconfig(self._pattern_item, image=img)
 
@@ -797,6 +1039,8 @@ class Viewer:
             self._draw_sprint_arrow(cv, x, y, a.last_dir, c)
         self.shelter_counts = counts
         self.sprinting_ids = {a.id for a, _, _ in sprinting}
+        cv.tag_raise('region')
+        cv.tag_raise('region_text')
         if selected is not None:
             x0, y0 = selected.col * c, selected.row * c
             cv.create_rectangle(x0 - 2, y0 - 2, x0 + c + 2, y0 + c + 2, outline=SELECT_COLOR,
@@ -877,7 +1121,48 @@ class Viewer:
                       for s in self.species if f'deaths_predation_{s}' in st]
         if pred_parts:
             parts[-1] += f'({" · ".join(pred_parts)})'
+        cause_total = getattr(self.sim.world, 'cause_total', None) or {}
+        slide = int(cause_total.get('landslide', 0) or 0) if self.has_landslide else 0
+        if slide:
+            parts.append(f'산사태 {slide}')
+            total += slide
         self.deaths_label.config(text='누적 사망: ' + ' · '.join(parts) + f' · 합계 {total}')
+        self.region_label.config(text=self._region_text())
+
+    def _region_text(self):
+        """도로 · 산사태로 나뉜 구역별 면적 · 물 · 종별 마릿수.
+        나뉘지 않았으면 산사태 요약 한 줄(산사태도 없으면 빈 글자)."""
+        w = self.sim.world
+        slides = len(getattr(w, 'landslides', None) or ()) if self.has_landslide else 0
+        if not self._show_regions(w):
+            if not slides:
+                return ''
+            lost = sum(1 for x in w.rubble if x)
+            return f'산사태 {slides}회 · 무너져 쓸 수 없게 된 땅 {lost}칸'
+        summary = w.region_summary()
+        big = [r for r in summary if r['id'] != 'small']
+        made = [f'도로 {len(w.roads)}개'] if getattr(w, 'roads', None) else []
+        if self._corridor_count(w):
+            made.append(f'생태통로 {self._corridor_count(w)}곳')
+        if slides:
+            made.append(f'산사태 {slides}회')
+        lines = [f'서식지 구역 {len(big)}개 ({", ".join(made)})']
+        for i, reg in enumerate(summary):
+            if reg['id'] == 'small':
+                name = f'작은 구역 {reg["regions"]}곳'
+            else:
+                name = f'구역 {i + 1}'
+            counts = reg['counts']
+            each = ' · '.join(f'{SPECIES_NAME.get(s, s)} {counts.get(s, 0)}'
+                              + ('(없음)' if counts.get(s, 0) == 0 else '')
+                              for s in self.species)
+            water = '' if reg['water'] else ', 물 없음!'
+            lines.append(f'  {name} ({reg["cells"]}칸{water}): {each}')
+        return '\n'.join(lines)
+
+    @staticmethod
+    def _corridor_count(w):
+        return sum(1 for t, name in getattr(w, 'events', ()) if name == '생태통로')
 
     def _count_text(self, st):
         """종별 마릿수 두 줄: 초식 합계 — 종별 / 육식 합계 — 종별. 0마리면 (멸종)."""
@@ -935,7 +1220,8 @@ class Viewer:
         W, H = int(cv['width']), int(cv['height'])
         self.chart_info = draw_dual_chart(
             cv, self._series, (0, 0, W, H), self._total_line(HERB_TOTAL),
-            self._total_line(CARN_TOTAL), a, b, t_min, smooth=_smooth_for(rng), big=False)
+            self._total_line(CARN_TOTAL), a, b, t_min, smooth=_smooth_for(rng), big=False,
+            events=getattr(self.sim.world, 'events', None))
 
     def _total_line(self, key):
         """(키, 이름, 색) — 초식 / 육식 합계 선."""
@@ -963,9 +1249,15 @@ class Viewer:
                 streak = int(getattr(a, 'streak', 0) or 0)
                 state = '질주 가능(같은 방향이면 2칸)' if self.is_sprinting(a) else '질주 불가'
                 reach += f'\n같은 방향 연속 이동 {streak}/{need} → {state}'
+            region = ''
+            if self._show_regions(self.sim.world):
+                big = self._big_regions(self.sim.world)
+                rid = self.sim.world.region[a.row * self.sim.world.cols + a.col]
+                pos = next((i for i, reg in enumerate(big) if reg['id'] == rid), None)
+                region = f'  · 구역 {pos + 1}' if pos is not None else '  · 작은 구역'
             self.sel_label.config(
                 text=f'#{a.id} {SPECIES_NAME.get(a.species, a.species)}({kind})'
-                     f'  위치 ({a.row}, {a.col})  나이 {a.age}{where}\n'
+                     f'  위치 ({a.row}, {a.col})  나이 {a.age}{where}{region}\n'
                      f'energy {a.energy:.1f} (배고픔 {100 - a.energy:.0f})   '
                      f'hydration {a.hydration:.1f} (목마름 {100 - a.hydration:.0f})\n'
                      + reach + (f'\n⚠ {", ".join(warn)}' if warn else ''),
@@ -977,7 +1269,15 @@ class Viewer:
             w = self.sim.world
             burrow = getattr(w, 'is_burrow', None)
             b_names = '·'.join(SPECIES_NAME.get(s, s) for s in BURROW_USERS)
-            if w.is_water(r, c):
+            if self.has_landslide and w.is_rubble(r, c):
+                kind = '산사태 잔해 — 무너진 땅. 어떤 동물도 지나갈 수 없고 풀·관목·굴이 영구히 사라짐'
+            elif self.has_roads and w.is_road(r, c):
+                kind = '도로(울타리) — 어떤 동물도 건널 수 없음. 풀·관목·굴·물이 사라짐'
+            elif self.has_roads and w.is_corridor(r, c):
+                kind = '생태통로 — 도로를 건널 수 있게 연 통로(풀은 자라지 않음)'
+            elif self.has_roads and w.is_dried(r, c):
+                kind = '마른 호수 바닥 — 도로에 잘린 호수의 작은 쪽이 말라 버린 곳(물·풀 없음)'
+            elif w.is_water(r, c):
                 kind = '물웅덩이'
             elif callable(burrow) and burrow(r, c):
                 kind = (f'은신처(굴) — {b_names}만 들어갈 수 있고, 안에 있으면 '
@@ -1014,7 +1314,7 @@ class Viewer:
         self._render_chart()
         self._render_selection_text(selected)
         if not w.animals:
-            self.message.config(text='모든 동물이 사라졌습니다. 자동 정지 — 새 배치(R)로 다시 시작하세요.')
+            self._say('모든 동물이 사라졌습니다. 자동 정지 — 새 배치(R)로 다시 시작하세요.')
         self.last_render_ms = (time.perf_counter() - t0) * 1000
         if self.graph_win is not None:
             # 재생 중에는 시간 간격(GRAPH_INTERVAL)마다만, 정지 상태(한 step · 새 배치)에서는 바로 다시 그린다
@@ -1027,6 +1327,7 @@ class Viewer:
 
     def destroy(self):
         self.stop()
+        self._clear_landslide_flash()
         if self.graph_win is not None:
             self.graph_win.close()
         try:
@@ -1168,12 +1469,13 @@ def _peaks(ys, half, prominence):
 
 
 def draw_dual_chart(cv, ser, box, left, right, a, b, t_min=1, smooth=GRAPH_SMOOTH, big=False,
-                    title=None):
+                    title=None, events=None):
     """캔버스 box 안에 두 축 시계열을 그린다(lv_timeseries 차트와 같은 구성).
 
     left / right = (열 이름, 범례 이름, 축 이름, 색). 왼쪽 = 실선 · 왼쪽 눈금, 오른쪽 = 점선 · 오른쪽 눈금.
     진한 선 = smooth step 이동 평균, 흐린 띠 = 원값(가로 1픽셀 구간의 최소~최대). 두 축은 따로 자동 눈금.
     가로축 = history 색인 [a, b) (최소 t_min step 폭). big=True 면 큰 글자 · 봉우리 · 한 줄 요약.
+    events = [(turn, 이름), ...]: 환경 변화를 준 turn에 세로 점선과 이름을 그린다(같은 turn은 한 줄로).
     돌려주는 dict: summary(한 줄 요약), ymax(왼쪽, 오른쪽), peaks({열: [turn, ...]}).
     """
     X0, Y0, X1, Y1 = box
@@ -1288,6 +1590,7 @@ def draw_dual_chart(cv, ser, box, left, right, a, b, t_min=1, smooth=GRAPH_SMOOT
         elif sm:
             cv.create_oval(X(tx[0]) - 2, Y(sm[0]) - 2, X(tx[0]) + 2, Y(sm[0]) + 2, fill=color,
                            outline='')
+    _draw_events(cv, events, X, t_start, t_end, x1, y0, y1, fs)
     if not big:
         return info
 
@@ -1461,10 +1764,35 @@ class GraphWindow:
         ph = H / len(panels)
         for k, (title, left, right) in enumerate(panels):
             info = draw_dual_chart(cv, ser, (0, k * ph, W, (k + 1) * ph), left, right, a, b,
-                                   t_min, smooth=smooth, big=True, title=title)
+                                   t_min, smooth=smooth, big=True, title=title,
+                                   events=getattr(v.sim.world, 'events', None))
             self.summaries.append(info['summary'])
         self.draws += 1
         self.last_draw_ms = (time.perf_counter() - t0) * 1000
+
+
+def _draw_events(cv, events, X, t_start, t_end, x_right, y0, y1, fs):
+    """환경 변화 표시: turn마다 세로 점선 + 이름(같은 turn의 변화는 '+'로 묶는다)."""
+    if not events:
+        return
+    grouped = {}
+    for t, name in events:
+        grouped.setdefault(t, []).append(name)
+    row = 0
+    for t in sorted(grouped):
+        if not (t_start <= t <= t_end):
+            continue
+        x = X(t)
+        cv.create_line(x, y0 + 1, x, y1, fill=EVENT_COLOR, dash=(3, 3), width=1)
+        counts = {}
+        for name in grouped[t]:
+            counts[name] = counts.get(name, 0) + 1
+        label = '+'.join(f'{n}×{k}' if k > 1 else n for n, k in counts.items())
+        anchor = 'ne' if x > x_right - 80 else 'nw'
+        dx = -3 if anchor == 'ne' else 3
+        cv.create_text(x + dx, y0 + 3 + row * (fs + 6), text=label, anchor=anchor,
+                       font=(FONT, fs, 'bold'), fill=EVENT_COLOR)
+        row = (row + 1) % 3          # 가까운 표시끼리 글자가 겹치지 않게 세 줄로 번갈아 둔다
 
 
 def _nice_ceil(v: float) -> float:

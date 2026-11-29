@@ -715,6 +715,108 @@ def write_fake_results(results_dir, seeds=(1, 2, 3), steps=250, episodes=200,
                         + [ep * (10 - i) for i, _ in enumerate(species)])
 
 
+class FragmentationViewerTest(unittest.TestCase):
+    """실제 World(규칙 정책)로 도로 · 생태통로 버튼을 눌러 본다."""
+
+    def test_road_buttons(self):
+        from food_chain import viewer
+        from food_chain.simulation import Simulation
+        sim = Simulation(seed=3, policy_mode='rule')
+        root = _make_root()
+        v = viewer.Viewer(root, sim, cell=10)
+        try:
+            self.assertTrue(v.has_roads)
+            self.assertEqual(v.region_label.cget('text'), '')
+            for _ in range(5):
+                v.step_once()
+            self.assertEqual(v.build_road('v'), '세로 도로')
+            root.update()
+            w = sim.world
+            # 도로 칸이 지형 색 키 'D'로 칠해지고, 구역 이름표 · 구역 패널이 생긴다
+            self.assertEqual(sum(1 for k in v._cell_keys if k == 'D'), sum(w.road))
+            self.assertEqual(sum(1 for k in v._cell_keys if k == 'X'), sum(w.dried))
+            self.assertEqual(len(v.canvas.find_withtag('region_text')), 2)
+            text = v.region_label.cget('text')
+            self.assertIn('구역 1', text)
+            self.assertIn('구역 2', text)
+            self.assertIn('세로 도로', v.message.cget('text'))
+            v.build_road('h')
+            self.assertEqual(len(v.canvas.find_withtag('region_text')), 4)
+            for _ in range(3):
+                v.step_once()
+            self.assertEqual(v.add_corridor(), '생태통로')
+            self.assertGreater(sum(1 for k in v._cell_keys if k == 'P'), 0)
+            self.assertEqual(len(v.canvas.find_withtag('region_text')), 3)
+            # 그래프 창에도 이벤트 표시선이 그려진다(오류 없이)
+            g = v.open_graph()
+            root.update()
+            self.assertGreater(g.draws, 0)
+            # 생태통로 칸 클릭 설명
+            k = w.corridor.index(True)
+            r, c = divmod(k, w.cols)
+            v._on_click(_Evt(c * v.cell + 2, r * v.cell + 2))
+            self.assertIn('생태통로', v.sel_label.cget('text'))
+            # 새 배치는 도로를 없앤다
+            v.reset()
+            self.assertEqual(sum(1 for k in v._cell_keys if k == 'D'), 0)
+            self.assertEqual(v.canvas.find_withtag('region_text'), ())
+            self.assertEqual(v.region_label.cget('text'), '')
+        finally:
+            v.destroy()
+
+    def test_landslide_button(self):
+        from food_chain import viewer
+        from food_chain.simulation import Simulation
+        sim = Simulation(seed=4, policy_mode='rule')
+        root = _make_root()
+        v = viewer.Viewer(root, sim, cell=10)
+        try:
+            self.assertTrue(v.has_landslide)
+            self.assertEqual(v.landslide_btn.cget('text'), '⛰ 산사태 (L) · 남은 모서리 4')
+            for _ in range(3):
+                v.step_once()
+            w = sim.world
+            before = {(a.row, a.col): a for a in w.animals}
+            self.assertEqual(v.landslide(), '산사태')
+            root.update()
+            # 무너진 칸에 있던 동물은 모두 죽었다
+            cells = w.last_landslide['cell_list']
+            hit = [before[divmod(k, w.cols)] for k in cells if divmod(k, w.cols) in before]
+            self.assertTrue(hit)
+            self.assertTrue(all(not a.alive for a in hit))
+            self.assertIn('모서리', v.message.cget('text'))
+            self.assertEqual(v.landslide_btn.cget('text'), '⛰ 산사태 (L) · 남은 모서리 3')
+            # 잔해 칸은 색 키 'L', 무너진 영역 테두리가 잠깐 보이고, 메시지 · 패널에 결과가 나온다
+            self.assertEqual(sum(1 for k in v._cell_keys if k == 'L'), sum(w.rubble))
+            self.assertGreater(len(v.canvas.find_withtag('landslide')), 0)
+            self.assertIn('산사태', v.message.cget('text'))
+            self.assertIn('쓸 수 없습니다', v.message.cget('text'))
+            self.assertIn('산사태', v.deaths_label.cget('text'))
+            self.assertIn('산사태 1회', v.region_label.cget('text'))
+            # 잔해 칸 클릭 설명
+            k = w.rubble.index(True)
+            r, c = divmod(k, w.cols)
+            v._on_click(_Evt(c * v.cell + 2, r * v.cell + 2))
+            self.assertIn('산사태 잔해', v.sel_label.cget('text'))
+            # 그 뒤로도 정상 진행되고, 아무도 잔해 위에 서지 않는다
+            for _ in range(10):
+                v.step_once()
+            self.assertTrue(all(not w.rubble[x.row * w.cols + x.col] for x in w.animals))
+            # 네 모서리가 다 무너지면 버튼이 꺼지고, 더 누르면 안내만 한다
+            for _ in range(3):
+                self.assertEqual(v.landslide(), '산사태')
+            self.assertEqual(v.landslide_btn.cget('state'), 'disabled')
+            self.assertIsNone(v.landslide())
+            self.assertIn('모두', v.message.cget('text'))
+            # 새 배치는 잔해와 테두리를 없애고 버튼을 다시 켠다
+            v.reset()
+            self.assertEqual(sum(1 for k in v._cell_keys if k == 'L'), 0)
+            self.assertEqual(v.canvas.find_withtag('landslide'), ())
+            self.assertEqual(v.landslide_btn.cget('state'), 'normal')
+        finally:
+            v.destroy()
+
+
 class PlotsTest(unittest.TestCase):
     def setUp(self):
         try:

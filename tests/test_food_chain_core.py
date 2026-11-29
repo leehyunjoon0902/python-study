@@ -1493,6 +1493,284 @@ class SprintTest(unittest.TestCase):
         self.assertLess(out[1.0], out[0.0])
 
 
+class FragmentationTest(unittest.TestCase):
+    """서식지 단편화: 도로는 맵을 구역으로 나누고, 생태통로는 다시 잇는다."""
+
+    def test_road_splits_map_and_blocks_movement(self):
+        w = empty_world(seed=5)
+        self.assertEqual(len(w.region_cells), 1)
+        self.assertEqual(w.build_road("v"), "세로 도로")
+        big = [r for r in w.region_summary() if r["id"] != "small"]
+        self.assertEqual(len(big), 2)
+        self.assertTrue(all(r["water"] for r in big))
+        # 도로 칸: 풀 · 관목 · 굴이 없고 지나갈 수 없다
+        road = [k for k in range(w.rows * w.cols) if w.road[k]]
+        self.assertTrue(road)
+        for k in road:
+            self.assertTrue(w.block[k])
+            self.assertFalse(w.meadow[k] or w.browse[k] or w.burrow[k] or w.water[k])
+            self.assertNotIn(k, w.open_cells)
+        # 도로 바로 왼쪽에서 오른쪽으로 걸으면 막힌다
+        pos = w.roads[0][1]
+        r = next(r for r in range(w.rows) if w.road[r * w.cols + pos]
+                 and not w.block[r * w.cols + pos - 1])
+        a = put(w, "rabbit", r, pos - 1)
+        self.assertFalse(w.can_move(a, 4))
+        w.step({s: Scripted(default=4) for s in config.SPECIES})
+        self.assertEqual((a.row, a.col), (r, pos - 1))
+        # 물가 경로는 도로를 돌아가지 않는 같은 구역 안의 물을 가리킨다
+        for k in w.open_cells[::5]:
+            d = w.water_dir[k]
+            if d:
+                dr, dc = config.MOVES[d]
+                t = (k // w.cols + dr) * w.cols + k % w.cols + dc
+                self.assertFalse(w.block[t])
+                self.assertEqual(w.region[t], w.region[k])
+
+    def test_road_covers_water_and_dries_smaller_piece(self):
+        """도로는 호수 위로도 끊김 없이 지나가고, 잘린 호수의 작은 조각은 마른다."""
+        for seed in (1002, 42, 7):
+            w = World(seed=seed)
+            water0 = list(w.water)
+            C = w.cols
+            for o in ("v", "h"):
+                before = list(w.water)
+                n = len(before)
+                width = config.ROAD_WIDTH
+                axis = (lambda k: k % C) if o == "v" else (lambda k: k // C)
+                w.build_road(o)
+                pos = w.roads[-1][1]
+                line = {k for k in range(n) if pos <= axis(k) < pos + width}
+                # 도로는 맵 끝에서 끝까지 전부 도로 칸(물이 남지 않는다)
+                self.assertTrue(all(w.road[k] and not w.water[k] for k in line), (seed, o))
+                dried_now = [k for k in range(n) if before[k] and not w.water[k] and k not in line]
+                self.assertEqual(len(dried_now), w.last_dried)
+                self.assertTrue(all(w.dried[k] and not w.block[k] for k in dried_now))
+                # 도로가 자른 호수(도로 전 기준)마다: 양쪽에 물이 함께 남지 않는다(같은 크기면 예외),
+                # 남은 쪽은 원래 더 큰 조각이다
+                w2 = World.__new__(World)
+                w2.rows, w2.cols, w2.water = w.rows, w.cols, before
+                for pond in World._ponds_touching(w2, line):
+                    lo = [k for k in pond if axis(k) < pos]
+                    hi = [k for k in pond if axis(k) >= pos + width]
+                    left_lo = sum(w.water[k] for k in lo)
+                    left_hi = sum(w.water[k] for k in hi)
+                    if lo and hi and len(lo) != len(hi):
+                        small, big = (lo, hi) if len(lo) < len(hi) else (hi, lo)
+                        self.assertTrue(all(not w.water[k] for k in small), (seed, o))
+                        self.assertTrue(all(w.water[k] for k in big), (seed, o))
+                    else:
+                        self.assertEqual((left_lo, left_hi), (len(lo), len(hi)))
+            # 남은 물은 처음 물의 일부다(도로가 물을 새로 만들지 않는다)
+            self.assertTrue(all(water0[k] for k in range(len(w.water)) if w.water[k]))
+            # 물가 경로 · 구역 정보가 새 물에 맞게 다시 계산됐다
+            for k in w.open_cells[::9]:
+                if w.water_dir[k]:
+                    self.assertGreater(w.shore_dist[k], 0)
+        # seed 1002: 세로 도로가 가운데 호수 두 개를 잘라 작은 쪽 8칸 + 5칸이 마른다
+        w = World(seed=1002)
+        w.build_road("v")
+        self.assertEqual(w.last_dried, 13)
+
+    def test_road_pushes_animals_off_and_corridor_reconnects(self):
+        w = empty_world(seed=6)
+        C = w.cols
+        pos = min(max(0, int(round(config.ROAD_POSITIONS[0] * C)) - config.ROAD_WIDTH // 2),
+                  C - config.ROAD_WIDTH)
+        r = next(r for r in range(w.rows) if not w.water[r * C + pos])
+        a = put(w, "fox", r, pos)
+        w.build_road("v")
+        self.assertTrue(a.alive)
+        self.assertFalse(w.block[a.row * C + a.col])
+        self.assertIs(w.occ[a.row * C + a.col], a)
+        w.build_road("h")
+        self.assertEqual(len([x for x in w.region_summary() if x["id"] != "small"]), 4)
+        n = 4
+        while w.add_corridor() is not None:
+            n -= 1
+            big = [x for x in w.region_summary() if x["id"] != "small"]
+            self.assertEqual(len(big), n)
+        self.assertEqual(n, 1)                         # 생태통로 3곳이면 4구역이 하나로 이어진다
+        self.assertEqual([name for _, name in w.events],
+                         ["세로 도로", "가로 도로", "생태통로", "생태통로", "생태통로"])
+        self.assertTrue(any(w.corridor))
+        # 자리가 다 차면 더 놓지 않는다
+        self.assertIsNotNone(w.build_road("v"))
+        self.assertIsNotNone(w.build_road("v"))
+        self.assertIsNone(w.build_road("v"))
+
+    def test_prey_across_road_is_ignored(self):
+        w = empty_world(seed=7)
+        w.build_road("v")
+        pos = w.roads[0][1]
+        C = w.cols
+        r = next(r for r in range(2, w.rows - 2)
+                 if all(not w.block[r * C + c] for c in (pos - 2, pos - 1, pos + 2, pos + 3)))
+        fox = put(w, "fox", r, pos - 1, energy=20.0)
+        rabbit = put(w, "rabbit", r, pos + 2)           # 맨해튼 3칸이지만 도로 너머
+        obs = w.observe(fox)
+        self.assertIsNone(fox.target)
+        self.assertEqual(obs[2:4], (0, 0))
+        w.observe(rabbit)
+        self.assertIsNone(rabbit.target)                # 도로 너머의 여우는 위협이 아니다
+        # 같은 쪽에 있으면 보인다
+        near = put(w, "rabbit", r, pos - 2)
+        w.observe(fox)
+        self.assertIs(fox.target, near)
+
+    def test_reset_clears_roads(self):
+        w = empty_world(seed=8)
+        w.build_road("h")
+        w.add_corridor()
+        w.reset(8)
+        self.assertEqual(w.roads, [])
+        self.assertEqual(w.events, [])
+        self.assertFalse(any(w.road) or any(w.corridor) or any(w.dried))
+        self.assertEqual(w.block, w.water)
+
+
+class LandslideTest(unittest.TestCase):
+    """산사태: 네 모서리 중 한 곳이 크게 무너져 그 안의 동물은 모두 죽고, 그 칸은 영구히 쓸 수 없다."""
+
+    def test_corner_landslide_kills_animals_and_blocks_cells(self):
+        w = empty_world(seed=11)
+        C = w.cols
+        corner = find_cell(w, lambda r, c: r < 4 and c < 4 and not w.block[r * C + c])
+        victim = put(w, "rabbit", *corner)
+        near = find_cell(w, lambda r, c: 6 <= r < 10 and 6 <= c < 10 and not w.block[r * C + c]
+                         and w.occ[r * C + c] is None)
+        fox = put(w, "fox", *near)
+        far = put(w, "deer", *find_cell(
+            w, lambda r, c: r > w.rows - 10 and c > C - 10 and not w.block[r * C + c]))
+        self.assertEqual(w.landslide("nw"), "산사태")
+        info = w.last_landslide
+        cells = info["cell_list"]
+        self.assertEqual(info["corner"], "nw")
+        self.assertEqual(info["cells"], len(cells))
+        # 큰 규모: 맵의 8% 이상, 그리고 모서리 쪽 4분의 1을 넘지 않는다
+        self.assertGreater(len(cells), 0.08 * w.rows * C)
+        self.assertTrue(all(k // C < w.rows * 0.6 and k % C < C * 0.6 for k in cells))
+        # 모서리 근처 동물은 죽고, 반대쪽 모서리의 동물은 산다
+        self.assertFalse(victim.alive)
+        self.assertFalse(fox.alive)
+        self.assertEqual(victim.death_cause, "landslide")
+        self.assertTrue(far.alive)
+        self.assertEqual(info["killed"]["rabbit"], 1)
+        self.assertEqual(info["killed"]["fox"], 1)
+        self.assertNotIn(victim, w.animals)
+        self.assertEqual(w.cause_total["landslide"], 2)
+        self.assertEqual(w.metrics["deaths_rabbit_landslide"], 1)
+        # 무너진 칸: 지나갈 수 없고 풀 · 관목 · 굴이 없으며, 어떤 칸 목록에도 없다
+        for k in cells:
+            self.assertTrue(w.rubble[k] and w.block[k])
+            self.assertFalse(w.meadow[k] or w.browse[k] or w.burrow[k] or w.water[k])
+            self.assertIsNone(w.occ[k])
+            self.assertEqual(w.region[k], -1)
+        self.assertFalse(set(cells) & set(w.open_cells))
+        self.assertFalse(set(cells) & set(w.meadow_cells))
+        self.assertIsNot(w.block, w.water)
+        self.assertEqual(w.events, [(w.turn, "산사태")])
+
+    def test_each_corner_once_then_none(self):
+        w = empty_world(seed=14)
+        seen = []
+        for _ in range(4):
+            self.assertEqual(w.landslide(), "산사태")
+            seen.append(w.last_landslide["corner"])
+        self.assertEqual(sorted(seen), sorted(["nw", "ne", "sw", "se"]))
+        self.assertIsNone(w.landslide())                              # 네 곳 다 무너짐
+        self.assertIsNone(w.landslide("ne"))                          # 같은 모서리는 다시 안 된다
+        self.assertEqual(len(w.landslides), 4)
+        with self.assertRaises(ValueError):
+            w.landslide("middle")
+
+    def test_landslide_fills_lakes(self):
+        """영역 안의 호수는 메워지고, 남은 호수 조각은 모두 어떤 땅에서든 닿을 수 있다."""
+        C = None
+        for seed in (1, 2, 3, 11, 14):
+            w = World(seed=seed)
+            C = w.cols
+            water0 = list(w.water)
+            for corner in ("nw", "ne", "sw", "se"):
+                before = list(w.water)
+                w.landslide(corner)
+                info = w.last_landslide
+                cells = info["cell_list"]
+                filled = [k for k in cells if before[k]]
+                self.assertEqual(info["filled_water"], len(filled), (seed, corner))
+                for k in cells:
+                    self.assertFalse(w.water[k])
+                # 남은 물은 처음 물의 일부이고, 호수마다 지나갈 수 있는 땅과 맞닿아 있다
+                self.assertTrue(all(water0[k] for k in range(len(w.water)) if w.water[k]))
+                for pond in w._ponds_touching([k for k in range(len(w.water)) if w.water[k]]):
+                    self.assertTrue(any(
+                        0 <= k // C + dr < w.rows and 0 <= k % C + dc < C
+                        and not w.block[(k // C + dr) * C + k % C + dc]
+                        for k in pond for dr, dc in config.MOVES[1:]), (seed, corner))
+                # 물가 경로는 남은 물을 가리킨다(메워진 호수 쪽을 가리키지 않는다)
+                for k in w.open_cells[::7]:
+                    d = w.water_dir[k]
+                    if d:
+                        dr, dc = config.MOVES[d]
+                        t = (k // C + dr) * C + k % C + dc
+                        self.assertFalse(w.block[t])
+            self.assertLess(sum(w.water), sum(water0))
+        # seed 11: 왼쪽 위 산사태가 그 모서리 호수를 메운다
+        w = World(seed=11)
+        w.landslide("nw")
+        self.assertGreater(w.last_landslide["filled_water"], 0)
+
+    def test_rubble_blocks_movement_and_spawning_forever(self):
+        w = empty_world(seed=12)
+        w.landslide("se")
+        cells = set(w.last_landslide["cell_list"])
+        C = w.cols
+        # 잔해 바로 옆 칸에서 잔해 쪽으로는 못 간다
+        k, a_dir = next((k, a) for k in sorted(cells) for a in (1, 2, 3, 4)
+                        if 0 <= k // C - config.MOVES[a][0] < w.rows
+                        and 0 <= k % C - config.MOVES[a][1] < C
+                        and not w.block[k - config.MOVES[a][0] * C - config.MOVES[a][1]])
+        dr, dc = config.MOVES[a_dir]
+        rabbit = put(w, "rabbit", k // C - dr, k % C - dc)
+        self.assertFalse(w.can_move(rabbit, a_dir))
+        # 많이 돌려도 잔해 위에는 아무도 서지 않는다(번식 · 유입 포함)
+        w2 = World(seed=13)
+        w2.landslide()
+        rubble = [k for k in range(w2.rows * w2.cols) if w2.rubble[k]]
+        sim_ctrl = make_controllers("rule", 13)
+        for _ in range(150):
+            w2.step(sim_ctrl)
+            self.assertTrue(all(w2.occ[k] is None for k in rubble))
+        self.assertEqual([k for k in range(w2.rows * w2.cols) if w2.rubble[k]], rubble)
+
+    def test_landslide_calls_died_and_respawns_in_train_mode(self):
+        w = World(seed=15, mode="train", randomize=False)
+        before = {s: w.count(s) for s in config.SPECIES}
+        died = []
+
+        class Spy(RandomPolicy):
+            def died(self, world, a):
+                died.append(a.id)
+
+        ctl = {s: Spy(Random(0)) for s in config.SPECIES}
+        w.landslide("sw", controllers=ctl)
+        killed = sum(w.last_landslide["killed"].values())
+        self.assertGreaterEqual(killed, 1)
+        self.assertEqual(len(died), killed)
+        self.assertEqual({s: w.count(s) for s in config.SPECIES}, before)   # train: 즉시 재생성
+        self.assertTrue(all(not w.rubble[a.row * w.cols + a.col] for a in w.animals))
+
+    def test_reset_clears_landslides(self):
+        w = empty_world(seed=16)
+        w.landslide()
+        w.reset(16)
+        self.assertEqual(w.landslides, [])
+        self.assertIsNone(w.last_landslide)
+        self.assertFalse(any(w.rubble))
+        self.assertEqual(w.block, w.water)
+        self.assertEqual(w.landslide("nw"), "산사태")                  # 새 배치 뒤에는 다시 된다
+
+
 class LearningTest(unittest.TestCase):
     def test_state_space_sizes(self):
         self.assertEqual(n_states("rabbit"), 3375)
