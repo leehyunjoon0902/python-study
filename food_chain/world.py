@@ -19,7 +19,10 @@ from . import config
 CAUSES = ("starvation", "dehydration", "predation", "age")
 # 재해 사망 원인. 평가 리포트 · CSV가 쓰는 CAUSES에는 넣지 않는다(평가 중에는 재해가 없다).
 LANDSLIDE = "landslide"
-ALL_CAUSES = CAUSES + (LANDSLIDE,)
+FIRE = "fire"            # 화재
+HUMAN = "human"          # 사람(사냥 · 퇴치)
+CULLED = "culled"        # 계층별 충격 실험에서 인위적으로 줄인 개체
+ALL_CAUSES = CAUSES + (LANDSLIDE, FIRE, HUMAN, CULLED)
 LANDSLIDE_CORNERS = ("nw", "ne", "sw", "se")     # 산사태가 일어나는 맵 모서리(북서 · 북동 · 남서 · 남동)
 
 
@@ -66,7 +69,7 @@ class Animal:
                  "energy", "hydration", "age", "lifespan", "cooldown", "alive", "death_cause",
                  "steps_alive", "prev_state", "prev_action", "reward_acc",
                  "target", "target_dist", "burrower", "refuge", "refuge_dist",
-                 "last_dir", "streak", "sprinter", "browser")
+                 "last_dir", "streak", "sprinter", "browser", "trait")
 
     def __init__(self, id, species, row, col, energy, hydration, age, lifespan, cooldown):
         self.id = id
@@ -95,6 +98,7 @@ class Animal:
         self.sprinter = species in config.SPRINTERS              # State에 '달리는 방향'이 붙는 종
         # 관목(잎 · 새순)을 먹는 종(browser)인가. 아니면 풀을 먹는다(grazer). 육식은 항상 False.
         self.browser = species in config.BROWSERS
+        self.trait = 1.0           # 돌연변이 실험의 '속도' 형질(기본 1.0 = 영향 없음)
 
     def __repr__(self):
         return (f"Animal({self.id}, {self.species}, ({self.row},{self.col}), "
@@ -144,6 +148,19 @@ class World:
         self.browse_edible_dt = self.browse_regrow * config.BROWSE_EDIBLE_LEVEL
 
         self._make_terrain(rng)
+        # 변수(화재 · 산성비 · 사람 · 돌연변이 · 강): 기본은 모두 꺼짐
+        self.burning = {}                  # 지금 타는 칸 → 남은 step
+        self.burnt = [-10 ** 9] * n        # 마지막으로 불탄 turn
+        self.fire_budget = 0               # 이번 화재가 더 태울 수 있는 칸 수
+        self.fires = []                    # 화재 기록(dict)
+        self.acid_until = -1               # 이 turn 전까지 산성비
+        self.humans = False                # 사람이 들어와 있는가
+        self.mutation = False              # 번식 때 형질이 변하는가
+        self.rivers = []                   # 놓인 강 기록
+        self.herd = bool(config.HERD_ENABLED)
+        self.herd_species = frozenset(config.HERD_SPECIES) if self.herd else frozenset()
+        self._herd_offsets = diamond(config.HERD_RADIUS)
+        self._herd_view = diamond(config.HERD_VIEW)
         self.events = []                   # 환경 변화 기록 (turn, 이름) — 그래프에 세로선으로 표시
         # 풀: eaten[i] = 마지막으로 뜯긴 시각. 수준 = (turn - eaten) / regrow, 0~1.
         full = rng.uniform(0.3, 1.0) if self.randomize else 0.6   # 처음부터 다 자란 칸의 비율
@@ -656,6 +673,271 @@ class World:
         self.events.append((self.turn, "산사태"))
         return "산사태"
 
+    # ── 변수: 화재 · 산성비 · 사람 · 돌연변이 · 강 · 계층별 충격 ─────────────────────
+    def _env_tick(self, controllers):
+        """step 시작마다: 불이 번지고, 산성비가 식물 성장을 늦추고, 사람이 사냥한다."""
+        rng = self.rng
+        t = self.turn
+        if self.burning:
+            R, C = self.rows, self.cols
+            meadow, browse, burnt = self.meadow, self.browse, self.burnt
+            fire = self.fires[-1] if self.fires else None
+            for k in list(self.burning):
+                if self.fire_budget > 0:
+                    r, c = divmod(k, C)
+                    for dr, dc in config.MOVES[1:]:
+                        rr, cc = r + dr, c + dc
+                        if 0 <= rr < R and 0 <= cc < C:
+                            j = rr * C + cc
+                            if (meadow[j] or browse[j]) and j not in self.burning \
+                                    and burnt[j] < (fire["turn"] if fire else t) \
+                                    and self.fire_budget > 0 and rng.random() < config.FIRE_SPREAD_PROB:
+                                self._ignite(j, controllers)
+                left = self.burning[k] - 1
+                if left <= 0:
+                    del self.burning[k]
+                else:
+                    self.burning[k] = left
+            if not self.burning and fire is not None and fire.get("end") is None:
+                fire["end"] = t
+        if t < self.acid_until:
+            # 산성비: 덜 자란 식물은 step마다 ACID_GROWTH 배만큼만 자란다(마지막 뜯긴 시각을 뒤로 민다)
+            shift = 1.0 - config.ACID_GROWTH
+            for cells, eaten, regrow in ((self.meadow_cells, self.eaten, self.regrow),
+                                         (self.browse_cells, self.browse_eaten, self.browse_regrow)):
+                full = t - regrow
+                for k in cells:
+                    if eaten[k] > full:
+                        eaten[k] += shift
+        if self.humans:
+            hunt = config.HUMAN_HUNT
+            burrow, C = self.burrow, self.cols
+            for a in self.animals:
+                p = hunt.get(a.species)
+                if p and a.alive and not burrow[a.row * C + a.col] and rng.random() < p:
+                    self._kill(a, HUMAN, controllers)
+
+    def _ignite(self, k, controllers=None):
+        t = self.turn
+        self.burning[k] = config.FIRE_BURN_STEPS
+        self.burnt[k] = t
+        self.fire_budget -= 1
+        if self.fires:
+            self.fires[-1]["cells"] += 1
+        if self.meadow[k]:
+            self.eaten[k] = t + config.FIRE_REGROW_DELAY
+        if self.browse[k]:
+            self.browse_eaten[k] = t + config.FIRE_REGROW_DELAY * self.browse_regrow / self.regrow
+        a = self.occ[k]
+        if a is not None and a.alive and not (a.burrower and self.burrow[k]) \
+                and self.rng.random() < config.FIRE_KILL_PROB:
+            if self.fires:
+                self.fires[-1]["killed"][a.species] += 1
+            self._kill(a, FIRE, controllers)
+
+    def start_fire(self, cell=None, controllers=None):
+        """화재: 식생 칸 하나에 불이 붙어 FIRE_MAX_FRACTION만큼까지 여러 step에 걸쳐 번진다.
+
+        불이 붙은 칸의 식물은 다 타고 FIRE_REGROW_DELAY만큼 늦게 다시 자란다. 그 칸의 동물은
+        FIRE_KILL_PROB 확률로 죽는다. 돌려주는 값: 이벤트 이름 '화재'(태울 식생이 없으면 None).
+        """
+        if cell is None:
+            cands = [k for k in self.meadow_cells + self.browse_cells if k not in self.burning]
+            if not cands:
+                return None
+            # 넓은 식생 덩어리에서 시작하도록 이웃이 많은 칸을 고른다
+            C = self.cols
+            veg = set(cands)
+            dense = [k for k in cands if sum((k + d) in veg for d in (1, -1, C, -C)) >= 3]
+            pool = dense or cands
+            cell = pool[self.rng.randrange(len(pool))]
+        self.fire_budget = max(1, round(config.FIRE_MAX_FRACTION * len(self.land_cells)))
+        self.fires.append({"turn": self.turn, "origin": cell, "cells": 0, "end": None,
+                           "killed": {s: 0 for s in config.SPECIES}})
+        self._ignite(cell, controllers)
+        self.events.append((self.turn, "화재"))
+        return "화재"
+
+    def acid_rain(self, steps=None):
+        """산성비: 식물이 ACID_DAMAGE만큼 상하고, steps(기본 ACID_RAIN_STEPS) 동안 느리게 자란다."""
+        t = self.turn
+        dmg = config.ACID_DAMAGE
+        for cells, eaten, regrow in ((self.meadow_cells, self.eaten, self.regrow),
+                                     (self.browse_cells, self.browse_eaten, self.browse_regrow)):
+            for k in cells:
+                lvl = (t - eaten[k]) / regrow
+                if lvl > 1.0:
+                    lvl = 1.0
+                if lvl > 0.0:
+                    eaten[k] = t - max(0.0, lvl - dmg) * regrow
+        self.acid_until = t + (config.ACID_RAIN_STEPS if steps is None else steps)
+        self.events.append((t, "산성비"))
+        return "산성비"
+
+    def acid_active(self):
+        return self.turn < self.acid_until
+
+    def set_humans(self, on=True):
+        """사람 진입(on=True) / 철수. 들어와 있는 동안 HUMAN_HUNT 확률로 동물을 사냥한다."""
+        on = bool(on)
+        if on == self.humans:
+            return None
+        self.humans = on
+        name = "사람 진입" if on else "사람 철수"
+        self.events.append((self.turn, name))
+        return name
+
+    def set_mutation(self, on=True):
+        """돌연변이 켜기 / 끄기. 켜면 번식할 때 새끼의 속도 형질(trait)이 조금씩 변한다."""
+        on = bool(on)
+        if on == self.mutation:
+            return None
+        self.mutation = on
+        name = "돌연변이 시작" if on else "돌연변이 끝"
+        self.events.append((self.turn, name))
+        return name
+
+    def mean_trait(self, species):
+        g = [a.trait for a in self.animals if a.alive and a.species == species]
+        return sum(g) / len(g) if g else float("nan")
+
+    def _capture_prob(self, pred, prey, prob):
+        """포획 확률 보정: 돌연변이(속도 형질 비) · 무리 희석 효과. 둘 다 꺼져 있으면 그대로."""
+        if pred.trait != 1.0 or prey.trait != 1.0:
+            prob = min(config.MUTATION_CATCH_CAP, prob * pred.trait / prey.trait)
+        if prey.species in self.herd_species:
+            k = self._herd_count(prey)
+            if k:
+                prob /= 1.0 + config.HERD_DILUTION * k
+        return prob
+
+    def _herd_count(self, a):
+        """a 주변 HERD_RADIUS 안의 같은 종 수(굴 안 제외)."""
+        R, C, occ = self.rows, self.cols, self.occ
+        r, c = a.row, a.col
+        n = 0
+        for dy, dx, _, _ in self._herd_offsets:
+            rr, cc = r + dy, c + dx
+            if 0 <= rr < R and 0 <= cc < C:
+                o = occ[rr * C + cc]
+                if o is not None and o.species == a.species:
+                    n += 1
+        return n
+
+    def _herd_obs(self, a):
+        """무리 동료 관측: 0 = 시야 안에 없음, 1~4 = 가장 가까운 동료 방향(2칸 이상), 5 = 이미 붙어 있음."""
+        R, C, occ = self.rows, self.cols, self.occ
+        r, c = a.row, a.col
+        for dy, dx, dist, d in self._herd_view:
+            rr, cc = r + dy, c + dx
+            if 0 <= rr < R and 0 <= cc < C:
+                o = occ[rr * C + cc]
+                if o is not None and o.species == a.species:
+                    return 5 if dist == 1 else d
+        return 0
+
+    def herd_index(self, species):
+        """같은 종 개체 하나당 HERD_RADIUS 안의 평균 동료 수(무리 정도)."""
+        g = [a for a in self.animals if a.alive and a.species == species]
+        return sum(self._herd_count(a) for a in g) / len(g) if g else float("nan")
+
+    def add_river(self, controllers=None):
+        """강: 맵 위에서 아래로 굽이치는 물길(폭 RIVER_WIDTH)을 놓는다. 여울(RIVER_FORDS곳)에서만 건넌다.
+
+        강 칸의 풀 · 관목 · 굴은 사라지고 그 위의 동물은 옆으로 밀려난다. 강가 RIVER_RIPARIAN칸 안의 땅은
+        풀밭이 된다(물가 식생). 이미 강이 있으면 None.
+        """
+        if self.rivers:
+            return None
+        R, C = self.rows, self.cols
+        rng = self.rng
+        width = max(1, int(config.RIVER_WIDTH))
+        # 굽이: 사인파 두 개 + 작은 무작위 걸음. 가운데에서 크게 벗어나지 않게.
+        x0 = C * rng.uniform(0.35, 0.65)
+        a1, f1, p1 = C * 0.12, rng.uniform(1.0, 1.6), rng.uniform(0, 2 * math.pi)
+        a2, f2, p2 = C * 0.05, rng.uniform(2.5, 4.0), rng.uniform(0, 2 * math.pi)
+        fords = set()
+        nf = max(0, int(config.RIVER_FORDS))
+        for i in range(nf):
+            mid = int((i + 1) * R / (nf + 1))
+            for r in range(mid - config.RIVER_FORD_LENGTH // 2,
+                           mid - config.RIVER_FORD_LENGTH // 2 + config.RIVER_FORD_LENGTH):
+                fords.add(r)
+        cells, prev = [], None
+        for r in range(R):
+            x = x0 + a1 * math.sin(2 * math.pi * f1 * r / R + p1) \
+                + a2 * math.sin(2 * math.pi * f2 * r / R + p2)
+            x = int(round(min(C - width - 2, max(2, x))))
+            span = range(x, x + width)
+            if prev is not None:                           # 위아래 줄이 끊기지 않게 가로로 이어 준다
+                lo, hi = min(prev, x), max(prev, x)
+                span = range(lo, hi + width)
+            prev = x
+            if r in fords:
+                continue
+            for c in span:
+                k = r * C + c
+                if not self.road[k] and not self.rubble[k]:
+                    cells.append(k)
+        if not cells:
+            return None
+        if self.block is self.water:
+            self.block = list(self.water)
+        for k in cells:
+            self.water[k] = True
+            self.block[k] = True
+            self.meadow[k] = False
+            self.browse[k] = False
+            self.burrow[k] = False
+            self.dried[k] = False
+        # 강가 식생
+        river = set(cells)
+        rip = config.RIVER_RIPARIAN
+        added = 0
+        t = self.turn
+        for k in cells:
+            r, c = divmod(k, C)
+            for dy in range(-rip, rip + 1):
+                for dx in range(-(rip - abs(dy)), rip - abs(dy) + 1):
+                    rr, cc = r + dy, c + dx
+                    if 0 <= rr < R and 0 <= cc < C:
+                        j = rr * C + cc
+                        if j not in river and not self.block[j] and not self.burrow[j] \
+                                and not self.meadow[j] and not self.browse[j] and not self.corridor[j]:
+                            self.meadow[j] = True
+                            self.dried[j] = False
+                            self.eaten[j] = t - 0.5 * self.regrow
+                            added += 1
+        self._terrain_changed()
+        self._push_off(cells)
+        self.rivers.append({"turn": t, "cells": len(cells), "riparian": added})
+        self.events.append((t, "강"))
+        return "강"
+
+    def cull(self, species, fraction, controllers=None):
+        """계층별 충격 실험: species 개체의 fraction(0~1)을 무작위로 없앤다. 없앤 수를 돌려준다."""
+        g = [a for a in self.animals if a.alive and a.species == species]
+        k = int(round(len(g) * fraction))
+        for a in self.rng.sample(g, k) if k else ():
+            self._kill(a, CULLED, controllers)
+        self.animals = [a for a in self.animals if a.alive]
+        for h in self.hunters:
+            self.hunters[h] = [a for a in self.animals if h in a.eats]
+        return k
+
+    def damage_plants(self, fraction, which=("grass", "browse")):
+        """계층별 충격 실험(생산자): 식생 칸의 fraction을 무작위로 골라 다 뜯긴 상태(0)로 만든다."""
+        t = self.turn
+        n = 0
+        for kind in which:
+            cells = self.meadow_cells if kind == "grass" else self.browse_cells
+            eaten = self.eaten if kind == "grass" else self.browse_eaten
+            pick = self.rng.sample(cells, int(round(len(cells) * fraction)))
+            for k in pick:
+                eaten[k] = t
+            n += len(pick)
+        return n
+
     def _terrain_changed(self):
         """도로 · 생태통로가 바뀐 뒤: 물가 경로 · 칸 목록 · 구역 · 시야 캐시를 다시 만든다."""
         n = self.rows * self.cols
@@ -913,7 +1195,7 @@ class World:
             total = 0.0
             for k in cells:
                 lvl = (t - eaten[k]) / regrow
-                total += 1.0 if lvl > 1.0 else lvl
+                total += 1.0 if lvl > 1.0 else (lvl if lvl > 0.0 else 0.0)
             out["grass_ratio"] = total / len(cells)
         else:
             out["grass_ratio"] = 0.0
@@ -923,7 +1205,7 @@ class World:
             total = 0.0
             for k in cells:
                 lvl = (t - eaten[k]) / regrow
-                total += 1.0 if lvl > 1.0 else lvl
+                total += 1.0 if lvl > 1.0 else (lvl if lvl > 0.0 else 0.0)
             out["browse_ratio"] = total / len(cells)
         else:
             out["browse_ratio"] = 0.0
@@ -1111,8 +1393,9 @@ class World:
                     threat = f
         a.target = threat
         a.refuge = -1
+        herd = (self._herd_obs(a),) if sp in self.herd_species else ()
         if threat is None:
-            return (eb, hb, g, wd, 0, 0, 0) if a.sprinter else (eb, hb, g, wd, 0, 0)
+            return ((eb, hb, g, wd, 0, 0, 0) if a.sprinter else (eb, hb, g, wd, 0, 0)) + herd
         a.target_dist = best
         if a.burrower and (best <= near or eb):
             # 굴을 쓰는 종(토끼)만: 위협이 가깝거나, 위협이 보이는데 굶주리지 않았으면(energy 단계 ≥ 1)
@@ -1130,9 +1413,9 @@ class World:
                     break
         if a.sprinter:
             return (eb, hb, g, wd, direction(threat.row - r, threat.col - c),
-                    1 if best <= near else 2, a.last_dir)
+                    1 if best <= near else 2, a.last_dir) + herd
         return (eb, hb, g, wd,
-                direction(threat.row - r, threat.col - c), 1 if best <= near else 2)
+                direction(threat.row - r, threat.col - c), 1 if best <= near else 2) + herd
 
     def open_path(self, r, c, dr, dc):
         """(r, c)에서 (r + dr, c + dc)까지 물 · 굴이 아닌 칸만 거치는 최단 경로가 있는가.
@@ -1166,6 +1449,8 @@ class World:
         self.hunts = 0
         for s in self.hunts_by:
             self.hunts_by[s] = 0
+        if self.burning or self.humans or self.turn < self.acid_until:
+            self._env_tick(controllers)
         order = self.animals[:]
         self.rng.shuffle(order)
         observe, apply = self.observe, self._apply
@@ -1229,7 +1514,7 @@ class World:
                 elif hungry and o.species in a.eats:
                     # 먹이 칸으로 진입 시도 = 덮치기. 실패하면 제자리에 머문다.
                     attacked = True
-                    pounce = self._hunt[sp][o.species]["pounce"]
+                    pounce = self._capture_prob(a, o, self._hunt[sp][o.species]["pounce"])
                     if pounce >= 1.0 or rng.random() < pounce:
                         captured = o
                         moved = True
@@ -1285,6 +1570,8 @@ class World:
         cost = p["move_cost"] if moved else p["stay_cost"]
         if sprinted:
             cost += p.get("sprint_cost", 0.0)
+        if moved and a.trait != 1.0:                     # 돌연변이: 빠른 개체는 움직일 때 더 소모한다
+            cost *= a.trait ** config.MUTATION_COST_EXP
         if a.energy < config.FAMINE_BELOW:               # 기근 대사: 굶주리면 소모가 준다(종별 배율)
             cost *= p.get("famine_cost_mult", 1.0)
         a.energy -= cost
@@ -1323,6 +1610,8 @@ class World:
                                 and (dist == 1 or self.open_path(r, c, dr, dc)):
                             # 굴 안의 먹이, 물 · 굴 너머(사이 칸이 막힌)의 먹이는 못 잡는다
                             prob = hunt[o.species]["catch" if dist == 1 else "catch_far"]
+                            if self.mutation or self.herd:
+                                prob = self._capture_prob(a, o, prob)
                             if prob > best:
                                 best = prob
                                 near = [(o, dist)]
@@ -1397,6 +1686,8 @@ class World:
                         a.hydration = min(config.MAX_HYDRATION, a.hydration + wet * lvl)
                     need = 2.0 * (config.MAX_ENERGY - before) / config.MAX_ENERGY
                     reward += config.REWARD_GRASS * (need if need < 1.0 else 1.0)
+            if sp in self.herd_species and config.HERD_REWARD and self._herd_count(a):
+                reward += config.HERD_REWARD             # 무리 본능 보상(무리 실험 D만)
             tgt = a.target
             near_dist = self.near[sp]
             if a.burrower and self.burrow[k]:
@@ -1484,8 +1775,14 @@ class World:
             a.energy /= 2.0                               # (예전 방식) 부모 energy를 자식과 반씩
             child = a.energy
         a.cooldown = p["breed_cooldown"]
-        self._spawn(a.species, cell=sites[self.rng.randrange(len(sites))],
-                    energy=child, hydration=a.hydration)
+        baby = self._spawn(a.species, cell=sites[self.rng.randrange(len(sites))],
+                           energy=child, hydration=a.hydration)
+        if baby is not None:
+            trait = a.trait
+            if self.mutation:                             # 돌연변이: 부모 형질 × exp(N(0, σ))
+                lo, hi = config.MUTATION_RANGE
+                trait = min(hi, max(lo, trait * math.exp(self.rng.gauss(0.0, config.MUTATION_SIGMA))))
+            baby.trait = trait
         self.births[a.species] += 1
         self.metrics["births_" + a.species] += 1
 

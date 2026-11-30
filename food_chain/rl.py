@@ -22,9 +22,15 @@ CARNIVORE_SHAPE = (3, 3, 5, 3, 5)         # (energy, hydration, 먹이 방향, �
 CARNIVORE_SIZED_SHAPE = CARNIVORE_SHAPE + (3,)   # + 먹이 크기(0 없음, 1 소형, 2 대형)
 
 
+HERD_DIM = 6   # 무리 동료: 0 없음, 1~4 가장 가까운 동료 방향(2칸 이상), 5 이미 붙어 있음
+
+
 def _shape(species):
     if species not in config.PREY:
-        return HERBIVORE_SPRINT_SHAPE if species in config.SPRINTERS else HERBIVORE_SHAPE
+        base = HERBIVORE_SPRINT_SHAPE if species in config.SPRINTERS else HERBIVORE_SHAPE
+        if config.HERD_ENABLED and species in config.HERD_SPECIES:
+            return base + (HERD_DIM,)
+        return base
     sizes = {config.PREY_SIZE[p] for p in config.PREY[species]}
     return CARNIVORE_SIZED_SHAPE if len(sizes) > 1 else CARNIVORE_SHAPE
 
@@ -61,7 +67,30 @@ _ENCODER_OF_SHAPE = {HERBIVORE_SHAPE: encode_herbivore,
                      HERBIVORE_SPRINT_SHAPE: encode_herbivore_sprint,
                      CARNIVORE_SHAPE: encode_carnivore,
                      CARNIVORE_SIZED_SHAPE: encode_carnivore_sized}
-ENCODERS = {s: _ENCODER_OF_SHAPE[STATE_SHAPE[s]] for s in config.SPECIES}
+
+
+def _generic_encoder(shape):
+    """임의의 상태 모양용 혼합 진법 인코더(무리 실험처럼 성분이 늘어난 경우)."""
+    def encode(o):
+        i = 0
+        for v, k in zip(o, shape):
+            i = i * k + v
+        return i
+    return encode
+
+
+def _encoder(shape):
+    return _ENCODER_OF_SHAPE.get(shape) or _generic_encoder(shape)
+
+
+ENCODERS = {s: _encoder(STATE_SHAPE[s]) for s in config.SPECIES}
+
+
+def configure():
+    """config(HERD_ENABLED 등)를 바꾼 뒤 상태 모양 · 인코더를 다시 만든다."""
+    for s in config.SPECIES:
+        STATE_SHAPE[s] = _shape(s)
+        ENCODERS[s] = _encoder(STATE_SHAPE[s])
 encode_rabbit = encode_herbivore
 encode_deer = ENCODERS["deer"]
 encode_fox = encode_carnivore

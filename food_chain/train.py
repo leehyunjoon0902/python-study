@@ -64,8 +64,17 @@ def plan(episodes, schedule="alternating"):
     return out
 
 
+def save_checkpoint(tables, checkpoint_dir, episode):
+    """학습 중간의 Q-Table 4개를 checkpoint_dir/ep{episode:04d}/ 에 저장한다(학습 과정 시각화용)."""
+    d = Path(checkpoint_dir) / f"ep{episode:04d}"
+    for s, t in tables.items():
+        t.save(d / f"{s}.json")
+    return d
+
+
 def train(episodes=None, steps=None, seed=0, schedule="alternating", save=True,
-          results_dir=None, out=print):
+          results_dir=None, out=print, checkpoint_every=None, checkpoint_dir=None):
+    """checkpoint_every=N이면 학습 전(episode 0)과 N episode마다 Q-Table을 checkpoint_dir에 남긴다."""
     episodes = config.TRAIN_EPISODES if episodes is None else episodes
     steps = config.TRAIN_STEPS if steps is None else steps
     tables = {s: QTable(s) for s in config.SPECIES}
@@ -74,6 +83,9 @@ def train(episodes=None, steps=None, seed=0, schedule="alternating", save=True,
                 for s in config.SPECIES}
     rule = {s: RulePolicy(s, Random(rng.random())) for s in config.CARNIVORES}
     rows = []
+    if checkpoint_every:
+        checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else config.Q_TABLE_DIR / "checkpoints"
+        save_checkpoint(tables, checkpoint_dir, 0)
     start = time.perf_counter()
     for ep, (learning, eps, carn_is_rule, alpha) in enumerate(plan(episodes, schedule)):
         world = World(seed=seed * 1000003 + ep, mode="train", record_history=False)
@@ -100,6 +112,8 @@ def train(episodes=None, steps=None, seed=0, schedule="alternating", save=True,
         for s in config.CARNIVORES:
             row[f"hunts_{s}"] = m[f"hunts_{s}"]
         rows.append({k: row[k] for k in LOG_COLUMNS})
+        if checkpoint_every and ((ep + 1) % checkpoint_every == 0 or ep + 1 == episodes):
+            save_checkpoint(tables, checkpoint_dir, ep + 1)
         if out and ((ep + 1) % max(1, episodes // 15) == 0 or ep == 0 or ep + 1 == episodes):
             who = ("초식" if learning == HERBIVORES else "육식" if learning == CARNIVORES
                    else "전체") + ("(육식=규칙)" if carn_is_rule else "")

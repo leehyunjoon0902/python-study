@@ -54,6 +54,51 @@
             "args": ["--plots"],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal"
+        },
+        {
+            "name": "학습 과정 영상 (--learning-viz)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "food_chain",
+            "args": ["--learning-viz"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "계층별 충격 실험 (--shock)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "food_chain",
+            "args": ["--shock"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "변수 실험: 화재·산성비·사람·돌연변이·강 (--scenarios)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "food_chain",
+            "args": ["--scenarios"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "무리 생활 학습 (--herd-train)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "food_chain",
+            "args": ["--herd-train"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "무리 생활 비교 (--herd)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "food_chain",
+            "args": ["--herd"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
         }
     ]
 }

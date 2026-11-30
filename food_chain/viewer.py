@@ -137,6 +137,10 @@ REGION_TEXT = '#ffffff'         # 지도 위 구역 번호
 REGION_BG = '#1c1f23'
 
 
+def config_value(name, default):
+    return getattr(_config, name, default)
+
+
 def _rgb(rgb) -> str:
     return '#%02x%02x%02x' % tuple(rgb)
 
@@ -337,6 +341,8 @@ class Viewer:
                           and callable(getattr(w, 'add_corridor', None)))
         # 재해(산사태)를 지원하는 World인가
         self.has_landslide = callable(getattr(w, 'landslide', None))
+        # 변수(화재 · 산성비 · 사람 · 돌연변이 · 강)를 지원하는 World인가
+        self.has_vars = callable(getattr(w, 'start_fire', None))
         self._landslide_timer = None
         self._terrain_ver = None             # 지형 캐시가 어떤 terrain_version 기준인지
         self.shelter_counts: dict = {}       # (은신처, 종) → 마리 수(매 프레임 다시 셈)
@@ -419,6 +425,22 @@ class Viewer:
         if self.has_roads or self.has_landslide:
             tk.Label(env, text='  재학습 없이 지금 세계의 지형만 바뀝니다', font=(FONT, 9),
                      fg='#868e96', bg=BG).pack(side='left')
+
+        if self.has_vars:
+            var = tk.Frame(left, bg=BG)
+            var.pack(fill='x', pady=(6, 0))
+            tk.Label(var, text='변수:', font=(FONT, 10, 'bold'), bg=BG).pack(side='left')
+            self.fire_btn = tk.Button(var, text='화재 (F)', command=self.start_fire,
+                                      bg='#fff0e6', activebackground='#ffd8a8', **bopt)
+            self.fire_btn.pack(side='left', padx=(6, 0))
+            self.acid_btn = tk.Button(var, text='산성비 (A)', command=self.acid_rain, **bopt)
+            self.acid_btn.pack(side='left', padx=4)
+            self.human_btn = tk.Button(var, text='사람 진입 (P)', command=self.toggle_humans, **bopt)
+            self.human_btn.pack(side='left')
+            self.mut_btn = tk.Button(var, text='돌연변이 켜기 (M)', command=self.toggle_mutation, **bopt)
+            self.mut_btn.pack(side='left', padx=4)
+            self.river_btn = tk.Button(var, text='강 만들기 (W)', command=self.add_river, **bopt)
+            self.river_btn.pack(side='left')
 
         self.message = tk.Label(left, text='', font=(FONT, 11, 'bold'), fg='#c92a2a',
                                 bg=BG, anchor='w')
@@ -590,6 +612,11 @@ class Viewer:
         if self.has_landslide:
             top.bind('<l>', lambda e: self.landslide())
             top.bind('<L>', lambda e: self.landslide())
+        if self.has_vars:
+            for key, fn in (('f', self.start_fire), ('a', self.acid_rain), ('p', self.toggle_humans),
+                            ('m', self.toggle_mutation), ('w', self.add_river)):
+                top.bind(f'<{key}>', lambda e, f=fn: f())
+                top.bind(f'<{key.upper()}>', lambda e, f=fn: f())
 
     # ------------------------------------------------------------ 그래프 창
     def open_graph(self):
@@ -746,6 +773,90 @@ class Viewer:
         self.render()
         self._flash_landslide(info.get('cell_list', ()))
         return name
+
+    # ------------------------------------------------------------ 변수(화재 · 산성비 · 사람 · 돌연변이 · 강)
+    def start_fire(self):
+        w = self.sim.world
+        if not self.has_vars:
+            return None
+        if w.burning:
+            self._say('이미 불이 번지고 있습니다. 꺼진 뒤에 다시 일으킬 수 있습니다.', '#c92a2a')
+            return None
+        name = w.start_fire(controllers=getattr(self.sim, 'controllers', None))
+        if name is None:
+            self._say('태울 식생이 없습니다.', '#c92a2a')
+        else:
+            self._say(f'Turn {w.turn}: 화재 발생 — 풀밭 · 관목을 따라 번집니다(최대 땅의 '
+                      f'{config_value("FIRE_MAX_FRACTION", 0.18) * 100:.0f}%). 불탄 곳은 늦게 다시 자랍니다.',
+                      '#d9480f')
+        self.render()
+        return name
+
+    def acid_rain(self):
+        w = self.sim.world
+        if not self.has_vars:
+            return None
+        if w.acid_active():
+            self._say(f'산성비가 이미 내리고 있습니다(turn {w.acid_until}까지).', '#c92a2a')
+            return None
+        name = w.acid_rain()
+        self._say(f'Turn {w.turn}: 산성비 — 식물이 상하고 turn {w.acid_until}까지 느리게 자랍니다.',
+                  '#5c940d')
+        self.render()
+        return name
+
+    def toggle_humans(self):
+        w = self.sim.world
+        if not self.has_vars:
+            return None
+        name = w.set_humans(not w.humans)
+        self.human_btn.config(text='사람 철수 (P)' if w.humans else '사람 진입 (P)',
+                              relief='sunken' if w.humans else 'raised')
+        self._say(f'Turn {w.turn}: {name} — ' + ('사람이 늑대 · 여우 · 사슴을 사냥합니다(최상위 포식자).'
+                                                 if w.humans else '사냥이 멈췄습니다.'), '#495057')
+        self.render()
+        return name
+
+    def toggle_mutation(self):
+        w = self.sim.world
+        if not self.has_vars:
+            return None
+        name = w.set_mutation(not w.mutation)
+        self.mut_btn.config(text='돌연변이 끄기 (M)' if w.mutation else '돌연변이 켜기 (M)',
+                            relief='sunken' if w.mutation else 'raised')
+        self._say(f'Turn {w.turn}: {name} — ' + ('새끼의 속도 형질이 부모와 조금씩 달라집니다. '
+                                                 '빠를수록 사냥 · 도주에 유리하지만 더 지칩니다.'
+                                                 if w.mutation else '형질 변화가 멈췄습니다.'), '#862e9c')
+        self.render()
+        return name
+
+    def add_river(self):
+        w = self.sim.world
+        if not self.has_vars:
+            return None
+        name = w.add_river(controllers=getattr(self.sim, 'controllers', None))
+        if name is None:
+            self._say('강은 하나만 놓을 수 있습니다.', '#c92a2a')
+        else:
+            info = w.rivers[-1]
+            self._say(f'Turn {w.turn}: 강 — 물길 {info["cells"]}칸, 강가 풀밭 {info["riparian"]}칸이 '
+                      f'생겼습니다. 여울에서만 건널 수 있습니다.', '#1864ab')
+            self.river_btn.config(state='disabled')
+        self.render()
+        return name
+
+    def _render_fire(self):
+        cv = self.canvas
+        cv.delete('fire')
+        w = self.sim.world
+        burning = getattr(w, 'burning', None)
+        if not burning:
+            return
+        cell, C = self.cell, w.cols
+        for k in burning:
+            r, c = divmod(k, C)
+            cv.create_rectangle(c * cell, r * cell, (c + 1) * cell, (r + 1) * cell,
+                                fill='#ff5c14', outline='#c92a2a', tags=('fire',))
 
     def _update_landslide_btn(self):
         """남은 모서리 수를 버튼에 보여 주고, 다 무너졌으면 버튼을 끈다."""
@@ -1209,6 +1320,23 @@ class Viewer:
             extra.append('외부 유입 누적 ' + ' · '.join(imm))
         if extra:
             lines.append(' · '.join(extra))
+        w = self.sim.world
+        if self.has_vars:
+            var = []
+            if w.burning:
+                var.append(f'[화재] 타는 칸 {len(w.burning)}')
+            if w.acid_active():
+                var.append(f'[산성비] turn {w.acid_until}까지')
+            if w.humans:
+                kills = ' · '.join(f'{SPECIES_NAME.get(s, s)} {w.metrics.get(f"deaths_{s}_human", 0)}'
+                                   for s in self.species if w.metrics.get(f'deaths_{s}_human', 0))
+                var.append('[사람] 사냥 중' + (f'(누적 {kills})' if kills else ''))
+            if w.mutation or any(a.trait != 1.0 for a in w.animals):
+                tr = ' · '.join(f'{SPECIES_NAME.get(s, s)} {w.mean_trait(s):.2f}'
+                                for s in self.species if w.n_alive.get(s))
+                var.append(f'[돌연변이] 평균 속도 형질 {tr}')
+            if var:
+                lines.append(' · '.join(var))
         return '\n'.join(lines)
 
     def _render_chart(self):
@@ -1306,6 +1434,8 @@ class Viewer:
                 if a.id == self._selected_id:
                     selected = a
                     break
+        if self.has_vars:
+            self._render_fire()
         self._render_vision(selected)
         self._render_animals(selected)
         st = w.stats()

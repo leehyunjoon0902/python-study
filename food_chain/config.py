@@ -78,7 +78,46 @@ CORRIDOR_LENGTH = 3           # 생태통로(도로를 건너는 통로) 하나�
 # 물 · 도로 칸은 무너지지 않는다. 모서리마다 한 번씩, 최대 네 번. 학습은 다시 하지 않는다.
 LANDSLIDE_RADIUS_FRAC = (0.34, 0.44)   # 모서리에서 뻗는 반지름(맵 높이 · 너비 대비 비율, 범위에서 무작위)
 LANDSLIDE_EDGE_WAVE = 0.07             # 경계 굴곡의 세기(0이면 매끈한 4분의 1 타원)
-REGION_MIN_FRACTION = 0.02    # 뷰어에 따로 보여 줄 구역의 최소 면적(땅 칸 대비). 더 작으면 '작은 구역'으로 합친다
+# ── 변수(회의 '변수 리스트': 화재 · 산성비 · 인간 · 돌연변이 · 강) ─────────────────────────
+# 모두 뷰어 버튼이나 scenarios.py에서 켜는 '사건'이다. 기본 상태(평가 · 학습)에는 아무 영향이 없다.
+# 학습은 다시 하지 않는다: 평상시 환경에서 배운 정책이 바뀐 환경에서 어떻게 버티는지를 본다.
+# 화재(영향: 식물 + 그 위의 동물). 식생(풀밭 · 관목) 칸을 따라 여러 step에 걸쳐 번진다.
+FIRE_SPREAD_PROB = 0.42       # 타는 칸이 step마다 상하좌우 식생 칸으로 옮겨붙을 확률
+FIRE_BURN_STEPS = 3           # 한 칸이 타는 step 수
+FIRE_MAX_FRACTION = 0.18      # 화재 한 번이 태우는 최대 칸 수(땅 칸 대비)
+FIRE_KILL_PROB = 0.6          # 불이 옮겨붙은 칸에 있던 동물이 죽을 확률(굴 안 토끼는 안전)
+FIRE_REGROW_DELAY = 200       # 불탄 칸의 식물은 이만큼 더 늦게 다시 자란다(뿌리까지 탐)
+FIRE_ASH_STEPS = 300          # 영상 · 뷰어에 재 색이 남는 시간
+# 산성비(영향: 식물). 시작할 때 식물이 상하고, 기간 동안 느리게 자란다.
+ACID_RAIN_STEPS = 600         # 산성비 기간(step)
+ACID_GROWTH = 0.35            # 산성비 동안 식물 성장 속도 배율(1이면 영향 없음)
+ACID_DAMAGE = 0.5             # 산성비가 시작될 때 식물이 잃는 자란 정도(0~1)
+# 인간(영향: 최상위). 사람이 들어오면 step마다 개체별로 아래 확률로 사냥당한다(사냥 · 로드킬 · 퇴치).
+# 늑대 > 여우 > 사슴 순으로 압력이 크다(옐로스톤 늑대는 사람 때문에 1926년에 사라졌다).
+HUMAN_HUNT = {"wolf": 0.0015, "fox": 0.0008, "deer": 0.0004}
+# 돌연변이: 새끼는 부모의 '속도' 형질(trait, 기본 1.0)을 물려받되 조금씩 변한다(곱셈 정규 잡음).
+#   빠를수록(trait ↑): 사냥 · 도주 성공률 ↑, 대신 이동 energy 소모 ↑ (trait^MUTATION_COST_EXP 배).
+#   포획 확률 = 기본 확률 × (포식자 trait / 먹이 trait), 상한 MUTATION_CATCH_CAP.
+MUTATION_SIGMA = 0.08
+MUTATION_RANGE = (0.5, 2.0)
+MUTATION_COST_EXP = 1.5
+MUTATION_CATCH_CAP = 0.95
+# 강: 맵을 위에서 아래로 굽이치며 가로지르는 물길. 여울(얕은 곳)에서만 건널 수 있다.
+# 강가 RIVER_RIPARIAN칸 안의 땅은 풀밭이 된다(물가 식생). 물을 마실 수 있는 곳이 늘어난다.
+RIVER_WIDTH = 2
+RIVER_FORDS = 3               # 건널 수 있는 여울 수
+RIVER_FORD_LENGTH = 3         # 여울 하나의 길이(칸)
+RIVER_RIPARIAN = 2
+# 무리 생활(초식 무리 짓기): 같은 종이 HERD_RADIUS 안에 k마리 있으면 포획 확률이 1/(1 + HERD_DILUTION·k)
+# 배로 줄어든다(희석 효과 · 경계 효과). HERD_ENABLED = True면 사슴 State에 '가장 가까운 무리 동료 방향'이
+# 붙어서(상태 수 ×5) 따로 학습한 Q-Table(data/q_tables_herd/)을 쓴다. 기본은 꺼짐(기존 결과 그대로).
+HERD_ENABLED = False
+HERD_SPECIES = ("deer",)
+HERD_RADIUS = 2
+HERD_DILUTION = 0.35
+HERD_VIEW = 5                 # 무리 동료를 찾는 시야(맨해튼)
+HERD_REWARD = 0.0             # 무리 본능 보상: step 끝에 HERD_RADIUS 안에 동료가 있으면 +(0이면 없음, 실험 D에서 0.02)
+REGION_MIN_FRACTION = 0.02   # 뷰어에 따로 보여 줄 구역의 최소 면적(땅 칸 대비). 더 작으면 '작은 구역'으로 합친다
 DRINK_AMOUNT = 30.0           # 물가에 있으면 step마다 회복하는 hydration
 YIELD_ABOVE_HYDRATION = 70.0  # 물가의 동물이 이 값 이상이면, 목마른(<35) 같은 식성 동물에게 자리를 바꿔 준다
 

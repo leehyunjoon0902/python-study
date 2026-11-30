@@ -19,3 +19,8 @@ data/results/lv_trained.csv
 data/results/noimm/eval_random.csv
 data/results/noimm/eval_rule.csv
 data/results/noimm/eval_trained.csv
+
+# 큰 GIF는 다시 만들 수 있다(MP4 · PNG · 작은 GIF는 올린다)
+data/results/learning/learning_stages.gif
+data/results/learning/policy_compare.gif
+data/results/scenarios/variables_demo.gif

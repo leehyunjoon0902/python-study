@@ -1,4 +1,5 @@
-"""CLI: python -m food_chain --train | --eval | --lv | --watch | --plots"""
+"""CLI: python -m food_chain --train | --eval | --lv | --watch | --plots
+        | --train-checkpoints | --learning-viz | --shock | --scenarios | --herd-train | --herd"""
 import argparse
 import sys
 
@@ -34,11 +35,27 @@ def main(argv=None):
     p.add_argument("--warmup", type=int, default=0,
                    help="뷰어를 띄우기 전에 미리 진행할 step 수(그래프에는 처음부터 다 나온다)")
     p.add_argument("--plots", action="store_true", help="차트 PNG 저장")
+    # ── 추가 실험 · 시각화 ──
+    p.add_argument("--train-checkpoints", action="store_true",
+                   help="학습을 다시 돌려 10 episode마다 Q-Table 체크포인트만 저장(기존 Q-Table은 그대로)")
+    p.add_argument("--learning-viz", action="store_true",
+                   help="학습 과정 영상 · 행동 지도(data/results/learning/)")
+    p.add_argument("--quick", action="store_true", help="--learning-viz를 짧게(확인용)")
+    p.add_argument("--shock", action="store_true",
+                   help="계층별 충격 실험(data/results/shock/). --policy rule|trained 하나만 하려면 --policy 지정")
+    p.add_argument("--scenarios", action="store_true",
+                   help="변수 실험: 화재 · 산성비 · 사람 · 돌연변이 · 강(data/results/scenarios/)")
+    p.add_argument("--no-video", action="store_true", help="--scenarios에서 영상을 만들지 않음")
+    p.add_argument("--herd-train", action="store_true", help="무리 생활 조건으로 새로 학습(data/q_tables_herd/)")
+    p.add_argument("--herd", action="store_true", help="무리 생활 비교 실험(data/results/herd/)")
     args = p.parse_args(argv)
+    policy_given = any(a == "--policy" or a.startswith("--policy=") for a in (argv or sys.argv[1:]))
+    extra = (args.train_checkpoints or args.learning_viz or args.shock or args.scenarios
+             or args.herd_train or args.herd)
 
     if args.eval_ablation:
         args.eval = True
-    if not (args.train or args.eval or args.lv or args.watch or args.plots):
+    if not (args.train or args.eval or args.lv or args.watch or args.plots or extra):
         p.print_help()
         return 0
 
@@ -69,6 +86,45 @@ def main(argv=None):
     if args.plots:
         from . import plots                           # 지연 import (matplotlib 필요)
         for path in plots.make_all(results_dir=str(config.RESULTS_DIR)):
+            print(path)
+    if args.train_checkpoints:
+        from .train import train
+        train(episodes=args.episodes, steps=args.train_steps, seed=args.train_seed,
+              schedule=args.schedule, save=False, checkpoint_every=10,
+              checkpoint_dir=config.Q_TABLE_DIR / "checkpoints")
+    if args.learning_viz:
+        from . import learning_viz
+        try:
+            learning_viz.make_all(quick=args.quick)
+        except FileNotFoundError as err:
+            print(err)
+            return 1
+    if args.shock:
+        from . import shock
+        pols = (args.policy,) if policy_given and args.policy != "random" else ("rule", "trained")
+        seeds = tuple(range(1001, 1001 + (args.seeds or 3)))
+        for path in shock.run_all(policies=pols, seeds=seeds,
+                                  after=args.steps or 3000):
+            print(path)
+    if args.scenarios:
+        from . import scenarios
+        seeds = tuple(range(1001, 1001 + (args.seeds or 3)))
+        pol = args.policy if args.policy != "random" else "trained"
+        for path in scenarios.run_all(policy=pol, seeds=seeds, video=not args.no_video):
+            print(path)
+    if args.herd_train:
+        from . import herd
+        for reward in (False, True):              # C(보상 그대로) · D(무리 본능 보상)
+            herd.train_herd(episodes=args.episodes, steps=args.train_steps, seed=args.train_seed,
+                            reward=reward)
+    if args.herd:
+        from . import herd
+        try:
+            paths, _ = herd.compare(seeds=tuple(range(1001, 1001 + (args.seeds or 4))))
+        except FileNotFoundError as err:
+            print(err)
+            return 1
+        for path in paths:
             print(path)
     if args.watch:
         from .simulation import Simulation
