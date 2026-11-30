@@ -230,8 +230,6 @@ def demo_video(policy="trained", seed=1002, event_step=60, steps=900, every=3, o
         ctrls.append(make_controllers(policy, w.seed, tables))
         hists.append({s: [w.n_alive[s]] for s in config.SPECIES})
     frames = []
-    cell = 6
-    y_max = 60
     for t in range(steps + 1):
         if t == event_step:
             for v, w, c in zip(vars_, worlds, ctrls):
@@ -244,43 +242,24 @@ def demo_video(policy="trained", seed=1002, event_step=60, steps=900, every=3, o
                     h[s].append(w.n_alive[s])
         if t % every:
             continue
-        y_max = max(y_max, *(max(h[s]) for h in hists for s in config.SPECIES))
+        hm = max(1, *(max(h[s]) for h in hists for s in config.HERBIVORES))
+        cm = max(10, *(max(h[s]) for h in hists for s in config.CARNIVORES))
         panels = []
         for v, w, h in zip(vars_, worlds, hists):
-            m = render.render_map(w, cell)
-            head = Image.new("RGB", (m.width, 40), render.BG)
-            d = ImageDraw.Draw(head)
             on = t >= event_step and v != "none"
-            d.text((4, 2), LABEL[v], fill=(201, 42, 42) if on else render.INK, font=render.font(17, True))
-            sub = DESC.get(v, "비교 기준") if v != "none" else "비교 기준"
+            sub = DESC.get(v, "") if v != "none" else "비교 기준"
             if v == "mutation" and on:
                 sub = "평균 속도 " + " ".join(f"{config.SPECIES_LABEL[s]} {w.mean_trait(s):.2f}"
                                            for s in config.SPECIES if w.n_alive[s])
-            d.text((4, 22), sub + "   ·   " + "  ".join(f"{config.SPECIES_LABEL[s]} {w.n_alive[s]}"
-                                                       for s in config.SPECIES),
-                   fill=render.MUTED, font=render.font(11))
             ev = [(event_step, "")] if v != "none" else []
-            chart = render.line_chart(h, (m.width, 80), t_max=steps + 1, y_max=y_max, events=ev)
-            p = Image.new("RGB", (m.width, 40 + m.height + 80), render.BG)
-            p.paste(head, (0, 0))
-            p.paste(m, (0, 40))
-            p.paste(chart, (0, 40 + m.height))
-            panels.append(p)
-        pw, ph = panels[0].size
-        top = 64
-        frame = Image.new("RGB", (3 * pw + 40, top + 2 * (ph + 10)), render.BG)
-        d = ImageDraw.Draw(frame)
-        d.text((10, 6), "변수 실험 — 같은 생태계에 서로 다른 변수를 넣으면?", fill=render.INK,
-               font=render.font(22, True))
-        d.text((10, 36), f"step {t:>4} / {steps}   (변수는 step {event_step}에 발생, 재학습 없음, seed {seed})",
-               fill=render.MUTED, font=render.font(14))
-        frame.paste(render.species_legend((560, 24)), (frame.width - 570, 34))
-        for i, p in enumerate(panels):
-            r, c = divmod(i, 3)
-            frame.paste(p, (10 + c * (pw + 10), top + r * (ph + 10)))
-        frames.append(frame)
+            panels.append(render.panel_hq(w, h, LABEL[v], sub, (510, 340), steps + 1, events=ev,
+                                          title_color=(201, 42, 42) if on else None, chart_h=72,
+                                          compact=True, herb_max=hm, carn_max=cm))
+        frames.append(render.grid_frame(
+            panels, 3, "변수 실험 — 같은 생태계에 서로 다른 변수를 넣으면?",
+            f"step {t:>4} / {steps}   ·   변수는 step {event_step}에 발생, 재학습 없음 (seed {seed})"))
     out = Path(out_dir)
-    paths = [render.save_mp4(frames, out / "variables_demo.mp4", fps=24),
+    paths = [render.save_mp4(frames, out / "variables_demo.mp4", fps=24, crf=24),
              render.save_gif(frames[::3], out / "variables_demo.gif", fps=8, max_width=900)]
     frames[min(len(frames) - 1, (event_step + 120) // every)].save(out / "variables_demo_frame.png")
     return [p for p in paths if p]
@@ -296,7 +275,7 @@ def fire_gif(policy="trained", seed=1002, warmup=300, out_dir=OUT_DIR):
     frames = []
     t = 0
     while t < 400:
-        img = render.render_map(w, 9)
+        img = render.render_map_hq(w, (900, 600))
         head = Image.new("RGB", (img.width, 34), render.BG)
         d = ImageDraw.Draw(head)
         f = w.fires[0]
@@ -312,4 +291,4 @@ def fire_gif(policy="trained", seed=1002, warmup=300, out_dir=OUT_DIR):
         for _ in range(k):
             w.step(ctrl)
         t += k
-    return render.save_gif(frames, Path(out_dir) / "fire_spread.gif", fps=10, max_width=700)
+    return render.save_gif(frames, Path(out_dir) / "fire_spread.gif", fps=10, max_width=640, colors=64)
