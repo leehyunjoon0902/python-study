@@ -308,7 +308,7 @@ def _curve(scores, eps, upto, size, last):
     yc = top + ph - ph * 0.2
     for xx in range(left, left + pw, 18):
         d.line((xx, yc, xx + 9, yc), fill=(150, 150, 150), width=2)
-    d.text((left + pw - 6, yc - 8), "무작위로 고를 때 20%", fill=render.HQ_MUTED, font=render.font(30), anchor="rb")
+    d.text((left + pw * 0.42, yc - 8), "무작위로 고를 때 20%", fill=render.HQ_MUTED, font=render.font(30), anchor="lb")
     for x_ep, lab in ((0, "0"), (80, "80 · 초식 학습 끝"), (160, "160 · 육식 학습 끝"), (last, str(last))):
         x = left + pw * x_ep / last
         d.line((x, top, x, top + ph), fill=(222, 226, 230), width=2)
@@ -330,40 +330,19 @@ def _curve(scores, eps, upto, size, last):
 
 
 def policy_frame(e, last, panels, scores, eps):
-    """행동 지도 한 장(1920×1080)."""
+    """행동 지도 한 장(1920×1080): 위 = 종별 행동 지도 4개, 아래 = '좋은 행동' 비율 학습 곡선."""
     frame = Image.new("RGB", (1920, 1080), render.HQ_BG)
     d = ImageDraw.Draw(frame)
-    d.text((50, 22), f"학습된 행동 지도 — episode {e} / {last}", fill=render.HQ_INK, font=render.font(36, True))
-    tw = d.textlength(f"학습된 행동 지도 — episode {e} / {last}", font=render.font(36, True))
-    d.rounded_rectangle((70 + tw, 28, 70 + tw + 26 + d.textlength(_phase_label(e, last), font=render.font(22, True)), 68),
-                        radius=18, fill=(112, 72, 200))
-    d.text((83 + tw, 48), _phase_label(e, last), fill="white", font=render.font(22, True), anchor="lm")
-    d.text((50, 78), "가운데 = 상대 동물   화살표 = 그 칸에 있을 때 가장 많이 고르는 행동(학습된 모든 상태의 다수결, 연할수록 의견이 갈림)",
+    d.text((50, 24), f"학습된 행동 지도 · episode {e} / {last} ({_phase_label(e, last)})",
+           fill=render.HQ_INK, font=render.font(32, True))
+    d.text((50, 76), "가운데 = 상대 동물, 화살표 = 그 칸에 있을 때 가장 많이 고르는 행동 "
+                     "(초록 = 도망·추적, 분홍 = 그 밖, ? = 학습 안 됨, 연할수록 상태마다 행동이 갈림)",
            fill=render.HQ_MUTED, font=render.font(19))
-    lx = 1250
-    for col, lab in ((GOOD_C, "도망 · 추적"), (BAD_C, "그 밖"), ((173, 181, 189), "? 학습 안 됨")):
-        d.rounded_rectangle((lx, 82, lx + 20, 102), radius=4, fill=col)
-        d.text((lx + 28, 92), lab, fill=render.HQ_INK, font=render.font(19), anchor="lm")
-        lx += 50 + d.textlength(lab, font=render.font(19))
     x = 55
     for p in panels:
         frame.paste(p, (x, 120))
         x += p.width + 27
-    frame.paste(_curve(scores, eps, e, (1080, 430), last), (55, 622))
-    # 오른쪽: 점수 카드
-    tx, ty = 1170, 630
-    for i, (sp, *_rest) in enumerate(PANELS):
-        sc = scores[e][sp]
-        y = ty + i * 106
-        d.rounded_rectangle((tx, y, 1865, y + 94), radius=14, fill="white", outline=(222, 226, 230), width=2)
-        render._sprite(d, sp, tx + 16, y + 17, 60)
-        if sp in config.HERBIVORES:
-            big, small = f"포식자 쪽으로 {sc['toward'] * 100:.0f}%", f"반대쪽으로 도망 {sc['rate'] * 100:.0f}%"
-        else:
-            big, small = f"먹이 쪽으로 추적 {sc['rate'] * 100:.0f}%", ""
-        d.text((tx + 96, y + 30), big, fill=render.LINE[sp], font=render.font(30, True), anchor="lm")
-        d.text((tx + 96, y + 70), (small + "   " if small else "") + f"학습된 상태 {sc['seen']}/{sc['states']}",
-               fill=render.HQ_MUTED, font=render.font(19), anchor="lm")
+    frame.paste(_curve(scores, eps, e, (1810, 430), last), (55, 622))
     return frame
 
 
